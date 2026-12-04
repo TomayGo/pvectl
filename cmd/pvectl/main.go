@@ -9,7 +9,7 @@ package main
 
 import (
 	"context"
-		"fmt"
+	"fmt"
 	"os"
 	"os/signal"
 	"strings"
@@ -39,8 +39,8 @@ type globals struct {
 	// means "read this file" rather than "read it from a node".
 	configExplicit bool
 	logDir         string
-	verbose    bool
-	opts       plan.Options
+	verbose        bool
+	opts           plan.Options
 	// stateDir is where the lock, state.json and rolling.json live. There is
 	// no flag for it: it is state.Dir unless a test points it elsewhere.
 	stateDir string

@@ -35,7 +35,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main
 | `/etc/pve/pvectl/config.yaml` | topology, no secrets | root:www-data 0640 (pmxcfs) |
 | `/etc/pve/pvectl/maintenance.lock` | the cluster lock | created by pvectl |
 | `/etc/pve/pvectl/state.json` | resumable run state | created by pvectl |
+| `/etc/pve/pvectl/heartbeat.json` | "a pvectl is running", written every 30 s by a run | created by pvectl |
 | `/etc/pvectl/{token,kubeconfig,talosconfig}` | credentials, node-local | 0600 root |
+| `/etc/pvectl/offcluster.yaml` | the HA bastion's settings (see below); absent on the nodes | 0644 root |
+| `/etc/pvectl/pve-root-ca.pem`, `/etc/pvectl/ssh_known_hosts` | the bastion's copies of the cluster CA and the nodes' ssh host keys | 0644 root |
 | `/var/log/pvectl/<timestamp>.log` | one transcript per run | 0640 root |
 
 The completion script only calls back into the binary (`pvectl __complete`),
@@ -101,6 +104,88 @@ a machine that stays on.
 If a run stops partway, `pvectl resume` continues it and `pvectl abort` rolls it
 back. Both read the same `state.json`, so neither can invent a different plan.
 
+## Running it from the HA bastion (off-cluster)
+
+pvectl can also run on a host that is **not** a cluster node -- the HA bastion
+VM (`bastion`, `vm:110`) -- and drive a whole `rolling reboot|upgrade cluster`
+from there in one process, with no hand-off. The nodes' own `pvectl` and
+`/etc/pvectl/*` stay as the way in when the bastion or Ceph is down.
+
+**Which mode.** `/etc/pve/local` present means a cluster node, exactly as
+before. Without it, `/etc/pvectl/offcluster.yaml` means the bastion; anything
+else is refused (and says whether it looks like a PVE node whose pmxcfs is not
+mounted). A node's name is taken from where `/etc/pve/local` points, and a node
+the cluster definition does not list is refused rather than assumed safe.
+
+```yaml
+# /etc/pvectl/offcluster.yaml  (no secrets)
+name: bastion              # what locks and notifications call this host
+vmid: 110                  # this host's own guest: HA moves it out of a node's way
+nodes: {pve-1: 192.168.1.79, pve-2: 192.168.1.80, pve-3: 192.168.1.81}   # must match lan_ip
+state_dir: /etc/pve/pvectl                   # on the nodes (default)
+pve_ca: /etc/pvectl/pve-root-ca.pem          # default
+ssh:
+  user: root
+  known_hosts: /etc/pvectl/ssh_known_hosts   # one file, looked up under the node's name
+  identity_file: ""                          # empty: ssh's default key
+  connect_timeout: 10s
+  op_timeout: 30s
+session:
+  require_detached_for_network_guests: true  # refuse, not warn, on a bare terminal
+  trusted_sources: []                        # addresses/CIDRs known to be wired
+heartbeat_interval: 30s
+```
+
+- **The cluster definition is read from a node at every run**
+  (`/etc/pve/pvectl/config.yaml` over ssh), so the bastion cannot drift from it.
+  `--config FILE` still means that local file. Completion uses the node names in
+  `offcluster.yaml` and never waits on ssh.
+- **The lock, `state.json` and `rolling.json` are the nodes' own files**, in the
+  same formats, written over ssh with a small perl script: the data is checked
+  against its SHA-256 before anything is created or renamed, and the outcome
+  comes back as a marker on stdout (a perl `die` and a dropped ssh both exit
+  255, so the exit status cannot be trusted). A node can `resume` or `abort`
+  what the bastion started and the other way round. Roll the **same version out
+  to the three nodes first, then the bastion**: older nodes still honour the
+  lock and the state, but not the heartbeat below. `preflight` warns
+  (`peer-version`) when they differ, and (`ca-sync`, `hostkeys-sync`) when the
+  bastion's copy of the CA or of a node's host key has drifted.
+- **HA maintenance goes through ssh too.** `ha-manager` has no API, so it is run
+  on an online node other than the target. Enable and disable are idempotent, so
+  an attempt whose outcome is unknown is not waited on: the next node is asked at
+  once, and only when nobody can say is `manager_status` consulted.
+- **The bastion is itself an HA resource.** When the target hosts it, HA
+  live-migrates it away (`self-host` checks that it can: HA-managed and started,
+  nothing pinning it to the node, somewhere else to go), and power is never cut
+  while it is still there. Between the nodes of a rolling run pvectl waits for HA
+  to be quiet -- no migration running or pending, nothing left to return to the
+  node just done, on any online node -- seen twice, 15 s apart. A brief loss of
+  the API while the bastion itself moves is waited out (about 30 s).
+- **Every step starts by checking the lock is still ours.** If another node's
+  `abort` or `doctor --fix` released it, the run stops before doing anything
+  else. A lock that merely cannot be read is retried for about 30 s.
+- **A heartbeat says "a pvectl is running".** `abort`, `resume`, `doctor --fix`
+  and adopting a window refuse while the heartbeat of that very lock is recent
+  (under 2 minutes) -- `--force` overrides when you know it is dead. Nothing is
+  taken over automatically because a heartbeat went quiet.
+- **Run it inside `tmux`** (`tmux new -A -s pvectl`). Off the cluster `SIGHUP` and
+  `SIGPIPE` are ignored and `ssh` children get their own process group, so a
+  dropped terminal does not kill a node halfway. On a bare terminal the node
+  being worked on is finished, but a rolling run stops at the next node's
+  confirmation (`--yes` carries on). Before a rolling run starts, every remaining
+  node is checked: one that hosts a network-providing guest (the AP) fails
+  outright outside `tmux`/`screen`/a systemd unit.
+- **Not available off the cluster:** `shutdown cluster` and `start cluster` (the
+  first thing the former does is freeze Ceph with `pause`, and the bastion's disk
+  is on Ceph) and `config discover --write`. Run them on a node.
+- **Recovering a stopped rolling run is two steps**: `pvectl resume` finishes the
+  node that was interrupted (and says which nodes remain), then
+  `pvectl rolling reboot|upgrade cluster` carries on with the rest. A rolling run
+  refuses to start while an unfinished run is recorded for one of its nodes.
+- `doctor` also reports a lock file that is empty or torn (a pvectl that died
+  between creating and writing it) and leftover temporary files, and `--fix`
+  clears them when no run is open and no heartbeat is recent.
+
 ## What it will refuse to do
 
 Preflight blocks, and says why, when:
@@ -128,7 +213,7 @@ Each check has a name that `--skip-check` accepts, listed by `pvectl --help`.
 ## Notes on the implementation
 
 - **All Proxmox work goes through the API**, never ssh or `ceph` -- with two
-  exceptions. `upgrade` runs apt over `ssh root@<lan_ip>`, because the API's
+  exceptions (the bastion also keeps its state over ssh, see above). `upgrade` runs apt over `ssh root@<lan_ip>`, because the API's
   only way to install packages is the web UI's interactive terminal; it uses the
   root ssh trust PVE itself sets up between cluster nodes. And HA node
   maintenance is requested with the local
@@ -169,8 +254,15 @@ Each check has a name that `--skip-check` accepts, listed by `pvectl --help`.
 go test ./...
 ```
 
+The tests also run on a Windows workstation (`go vet ./...` and `go test ./...`);
+CI vets the Windows build as well. The off-cluster state scripts are run for real
+through `sh` and `perl` where those exist. `internal/state/pmxcfs_race_test.go`
+(build tag `pmxcfs`) is a test binary for the real cluster, never shipped: see
+its header.
+
 Covers the parts that cannot be exercised safely against the live cluster: the
-lock's exclusion and adoption, state round-trips through JSON, WoL packet
+lock's exclusion, adoption and heartbeat, the off-cluster state store, mode
+detection, state round-trips through JSON, WoL packet
 construction, silence-matcher regex escaping, the shape of each plan, apt
 simulation parsing and its refusal rules, installer-image tag handling, HA
 manager-status decoding and the node-affinity placement prediction, and that
