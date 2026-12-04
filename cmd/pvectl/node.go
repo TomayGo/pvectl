@@ -29,7 +29,7 @@ the node you are asking about.`),
 			if len(args) == 1 {
 				target = args[0]
 			}
-			e, lg, err := g.newEnv(target)
+			e, lg, err := g.newEnv(cmd.Context(), target)
 			if err != nil {
 				return err
 			}
@@ -170,11 +170,14 @@ func (g *globals) nodeOpCmd(use, command, short string) *cobra.Command {
 // fromRolling says the call comes from `rolling reboot`, which keeps its own
 // progress record; a standalone reboot has to update that record itself.
 func (g *globals) runNodeOp(ctx context.Context, target, command string, fromRolling bool) error {
-	e, lg, err := g.newEnv(target)
+	e, lg, err := g.newEnv(ctx, target)
 	if err != nil {
 		return err
 	}
 	defer lg.Close()
+	// Stopped first, whatever way this returns: a heartbeat left behind makes
+	// the `resume` that follows a failed run wait for it to age out.
+	defer g.startBeat(ctx, e, command)()
 	if command == plan.CmdUpgrade {
 		// A no-op inside a rolling upgrade, which resolved it already.
 		if err := g.resolveTalosAlias(ctx, e.Cfg, lg); err != nil {
@@ -184,7 +187,7 @@ func (g *globals) runNodeOp(ctx context.Context, target, command string, fromRol
 	}
 	banner(e, command)
 
-	if err := acquireLock(e, command); err != nil {
+	if err := g.acquireLock(ctx, e, command); err != nil {
 		return err
 	}
 	r, err := plan.NewRunner(e, command)
@@ -211,6 +214,7 @@ func (g *globals) runNodeOp(ctx context.Context, target, command string, fromRol
 		return err
 	}
 	closeRun(e, command, target, fromRolling)
+	g.dropLock()
 	e.Log.Plain("")
 	e.Log.Plain("%s %s completed in %s.", command, target, elapsed(start))
 	if plan.KeepsLockOnSuccess(command) {
@@ -235,7 +239,7 @@ func closeRun(e *plan.Env, command, target string, fromRolling bool) {
 		e.Log.Warnf("%v", err)
 	}
 	if !plan.KeepsLockOnSuccess(command) && !e.Opts.DryRun {
-		if err := state.RemoveState(e.StateDir); err != nil {
+		if err := state.RemoveStateIn(context.Background(), e.Stor()); err != nil {
 			e.Log.Warnf("could not clear state.json: %v", err)
 		}
 	}
@@ -269,7 +273,8 @@ func closesRollingEntry(rolling, command string) bool {
 }
 
 func closeRollingEntry(e *plan.Env, command, node string) {
-	prog, err := state.LoadRolling(e.StateDir)
+	ctx := context.Background()
+	prog, err := state.LoadRollingIn(ctx, e.Stor())
 	if err != nil || prog == nil {
 		return
 	}
@@ -282,8 +287,9 @@ func closeRollingEntry(e *plan.Env, command, node string) {
 		}
 	}
 	prog.Done = append(prog.Done, node)
-	if len(prog.Remaining()) == 0 {
-		if err := state.RemoveRolling(e.StateDir); err != nil {
+	remaining := prog.Remaining()
+	if len(remaining) == 0 {
+		if err := state.RemoveRollingIn(ctx, e.Stor()); err != nil {
 			e.Log.Warnf("could not clear rolling.json: %v", err)
 			return
 		}
@@ -291,9 +297,14 @@ func closeRollingEntry(e *plan.Env, command, node string) {
 		e.Log.Plain("This completes the %s of %s.", rollingWhat(prog.Command), strings.Join(prog.Order, ", "))
 		return
 	}
-	if err := prog.Save(e.StateDir); err != nil {
+	if err := prog.SaveIn(ctx, e.Stor()); err != nil {
 		e.Log.Warnf("could not record rolling progress: %v", err)
 	}
+	// `resume` finishes the one node a run stopped on, and nothing else. Say
+	// that the rest is still to do, and how.
+	e.Log.Plain("")
+	e.Log.Plain("The %s is not finished: %s remain. Continue with `pvectl %s cluster`.",
+		rollingWhat(prog.Command), strings.Join(remaining, ", "), rollingWhat(prog.Command))
 }
 
 // abandonRun backs out of a run that never executed a step.
@@ -314,7 +325,7 @@ func abandonRun(e *plan.Env, removeState bool) {
 	// behind would make `status` and `doctor` report a phantom interrupted
 	// run -- but only discard state this run actually created.
 	if removeState && !e.Opts.DryRun {
-		if err := state.RemoveState(e.StateDir); err != nil {
+		if err := state.RemoveStateIn(context.Background(), e.Stor()); err != nil {
 			e.Log.Warnf("could not clear state.json: %v", err)
 		}
 	}
@@ -327,7 +338,9 @@ func closingCommand(command string) string {
 	return "maint exit"
 }
 
-func acquireLock(e *plan.Env, command string) error {
+// acquireLock takes the maintenance lock for the Env's target, or adopts the
+// one a run for the same node left open, and tells the heartbeat about it.
+func (g *globals) acquireLock(ctx context.Context, e *plan.Env, command string) error {
 	if e.Opts.DryRun {
 		// Do not take a real lock for a dry run, but give the plan something
 		// to report so the lock step is exercised like any other.
@@ -336,7 +349,7 @@ func acquireLock(e *plan.Env, command string) error {
 		}}
 		return nil
 	}
-	lk, adopted, err := state.AcquireOrAdopt(e.StateDir, e.Self, e.Target, command)
+	lk, adopted, err := state.AcquireOrAdoptIn(ctx, e.Stor(), e.Self, e.Target, command, g.lockOptions(e))
 	if err != nil {
 		return err
 	}
@@ -346,7 +359,7 @@ func acquireLock(e *plan.Env, command string) error {
 	}
 	e.Adopted = adopted
 	e.Lock = lk
-	return nil
+	return g.holdLock(ctx, e, command, adopted)
 }
 
 // impactLines states what the operator loses, and states it per command:

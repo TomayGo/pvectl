@@ -104,6 +104,15 @@ type handoffCtx struct {
 	stateDir string
 	// run is what executes ssh.
 	run remote.Runner
+	// store is where rolling.json lives; nil means the directory stateDir.
+	store state.Store
+}
+
+func (h *handoffCtx) st() state.Store {
+	if h.store != nil {
+		return h.store
+	}
+	return state.LocalStore{Dir: h.stateDir}
 }
 
 func (h *handoffCtx) host(node string) remote.Host {
@@ -150,7 +159,7 @@ func (h *handoffCtx) handOff(ctx context.Context) error {
 	}
 	if !h.opts.DryRun {
 		// Warn-only elsewhere; here the peer depends on it.
-		if err := h.prog.Save(h.stateDir); err != nil {
+		if err := h.prog.SaveIn(ctx, h.st()); err != nil {
 			return fmt.Errorf("record progress before hand-off: %w", err)
 		}
 	}

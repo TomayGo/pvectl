@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ func (g *globals) newStatusCmd() *cobra.Command {
 		Short: "Show maintenance state, leftover flags, cordons and HA placement",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, lg, err := g.newEnv("")
+			e, lg, err := g.newEnv(cmd.Context(), "")
 			if err != nil {
 				return err
 			}
@@ -36,10 +37,10 @@ func showStatus(ctx context.Context, e *plan.Env) error {
 	lg.Plain("pvectl status (from %s)", e.Self)
 	lg.Plain("")
 
-	held, err := state.Peek(e.StateDir)
+	held, _, err := state.PeekRawIn(ctx, e.Stor())
 	switch {
 	case err != nil:
-		lg.Plain("maintenance lock : unreadable (%v)", err)
+		lg.Plain("maintenance lock : unreadable (%v)%s", err, lockFileNote(ctx, e))
 	case held == nil:
 		lg.Plain("maintenance lock : free")
 	default:
@@ -47,9 +48,15 @@ func showStatus(ctx context.Context, e *plan.Env) error {
 			held.Target, held.Command, held.Target,
 			held.Started.Format(time.RFC3339), time.Since(held.Started).Round(time.Second),
 			held.Holder, held.PID)
+		if held.Kind != "" || held.Host != "" {
+			lg.Plain("                   kind %s, host %s, written via %s", orDash(held.Kind), orDash(held.Host), orDash(held.Via))
+		}
+	}
+	if hb, herr := state.ReadHeartbeat(ctx, e.Stor()); herr == nil && hb != nil {
+		lg.Plain("last heartbeat   : %s", hb)
 	}
 
-	st, serr := state.LoadState(e.StateDir)
+	st, serr := state.LoadStateIn(ctx, e.Stor())
 	if serr != nil {
 		lg.Plain("run state        : unreadable (%v)", serr)
 	} else if st == nil {
@@ -78,7 +85,7 @@ func showStatus(ctx context.Context, e *plan.Env) error {
 			lg.Plain("    next step: %s (`pvectl resume` continues, `pvectl abort` rolls back)", next)
 		}
 	}
-	if roll, err := state.LoadRolling(e.StateDir); err == nil && roll != nil {
+	if roll, err := state.LoadRollingIn(ctx, e.Stor()); err == nil && roll != nil {
 		lg.Plain("%-17s: done %s; remaining %s", rollingWhat(roll.Command),
 			strings.Join(roll.Done, ", "), strings.Join(roll.Remaining(), ", "))
 	}
@@ -191,6 +198,24 @@ func showStatus(ctx context.Context, e *plan.Env) error {
 	return nil
 }
 
+// lockFileNote describes a lock file that could not be parsed: how big it is
+// and how old, which is what tells an empty half-created one from a hand edit.
+func lockFileNote(ctx context.Context, e *plan.Env) string {
+	fi, err := e.Stor().Stat(ctx, "maintenance.lock")
+	if err != nil || !fi.Exists {
+		return ""
+	}
+	return fmt.Sprintf(" -- %d bytes, written %s ago; `pvectl doctor --fix` removes a lock like this when no run is open",
+		fi.Size, time.Since(fi.ModTime).Round(time.Second))
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
 func matcherSummary(ms []alert.Matcher) string {
 	var parts []string
 	for _, m := range ms {
@@ -205,13 +230,66 @@ func matcherSummary(ms []alert.Matcher) string {
 
 // ---------- resume / abort ----------
 
+// earlyStore is the state store for a command that has to read state.json
+// before it knows which node it is about to act on (resume, abort).
+func (g *globals) earlyStore() (state.Store, error) {
+	rt, err := g.hostRuntime()
+	if err != nil {
+		return nil, err
+	}
+	return g.stateStore(rt, g.hostPool(rt)), nil
+}
+
+// refuseIfRunning stops a command that would take a run's lock away -- abort,
+// doctor --fix -- while a recent heartbeat says the run is alive and is
+// working on exactly this lock file. --force overrides: the heartbeat is
+// evidence, and a human may know better.
+//
+// A lock file that cannot be read has no contents to compare the heartbeat's
+// lock_sum with, so a recent heartbeat of any kind stands in for it.
+func (g *globals) refuseIfRunning(ctx context.Context, st state.Store) error {
+	if g.force {
+		return nil
+	}
+	hb, err := state.ReadHeartbeat(ctx, st)
+	if err != nil || hb == nil || hb.Token == g.runToken {
+		return nil
+	}
+	_, raw, perr := state.PeekRawIn(ctx, st)
+	now := time.Now()
+	alive := false
+	switch {
+	case raw == nil:
+	case perr != nil:
+		alive = hb.Age(now) <= state.DefaultHeartbeatMaxAge
+	default:
+		alive = hb.VouchesForLock(state.LockSum(raw), now, 0)
+	}
+	if !alive {
+		return nil
+	}
+	return fmt.Errorf("%w: %s; wait for it, or pass --force if you know it is dead", state.ErrLockBusy, hb)
+}
+
 func (g *globals) newResumeCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "resume",
 		Short: "Continue the interrupted run recorded in state.json",
-		Args:  cobra.NoArgs,
+		Long: strings.TrimSpace(`
+Finishes the one node whose run was interrupted. It does not carry on with the
+rest of a rolling run: when this is done it says which nodes remain and how to
+continue them (pvectl rolling reboot|upgrade cluster).
+
+A run that another pvectl is still working on (its heartbeat is recent) is not
+taken over without --force.`),
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := state.LoadState(g.stateDir)
+			ctx := cmd.Context()
+			store, err := g.earlyStore()
+			if err != nil {
+				return err
+			}
+			st, err := state.LoadStateIn(ctx, store)
 			if err != nil {
 				return err
 			}
@@ -221,13 +299,14 @@ func (g *globals) newResumeCmd() *cobra.Command {
 			if st.Finished {
 				return fmt.Errorf("the recorded %s %s run already finished", st.Command, st.Target)
 			}
-			e, lg, err := g.newEnv(st.Target)
+			e, lg, err := g.newEnv(ctx, st.Target)
 			if err != nil {
 				return err
 			}
 			defer lg.Close()
+			defer g.startBeat(ctx, e, st.Command)()
 			lg.Plain("resuming %s %s from step %s", st.Command, st.Target, st.FirstIncomplete())
-			if err := acquireLock(e, st.Command); err != nil {
+			if err := g.acquireLock(ctx, e, st.Command); err != nil {
 				return err
 			}
 			r, err := plan.ResumeRunner(e, st)
@@ -235,16 +314,17 @@ func (g *globals) newResumeCmd() *cobra.Command {
 				return err
 			}
 			e.State.SetDryRun(e.Opts.DryRun)
-			if err := e.Confirm(cmd.Context(), fmt.Sprintf("About to resume %s %s.", st.Command, st.Target)); err != nil {
+			if err := e.Confirm(ctx, fmt.Sprintf("About to resume %s %s.", st.Command, st.Target)); err != nil {
 				return err
 			}
 			start := time.Now()
-			if err := r.Run(cmd.Context()); err != nil {
+			if err := r.Run(ctx); err != nil {
 				return err
 			}
 			// A rolling reboot that was rescued with `resume` still has to
 			// close its entry, or the next roll reboots this node again.
 			closeRun(e, st.Command, st.Target, false)
+			g.dropLock()
 			lg.Plain("")
 			lg.Plain("resume completed in %s.", elapsed(start))
 			return nil
@@ -265,17 +345,28 @@ was what failed.
 
 Steps that cannot be undone -- a host that has already been powered off -- are
 reported rather than silently skipped, because the operator still has to deal
-with them.`),
+with them.
+
+A run that another pvectl is still working on (its heartbeat is recent) is not
+rolled back from under it without --force.`),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := state.LoadState(g.stateDir)
+			ctx := cmd.Context()
+			store, err := g.earlyStore()
+			if err != nil {
+				return err
+			}
+			st, err := state.LoadStateIn(ctx, store)
 			if err != nil {
 				return err
 			}
 			if st == nil {
 				return fmt.Errorf("no run to abort")
 			}
-			e, lg, err := g.newEnv(st.Target)
+			if err := g.refuseIfRunning(ctx, store); err != nil {
+				return err
+			}
+			e, lg, err := g.newEnv(ctx, st.Target)
 			if err != nil {
 				return err
 			}
@@ -288,20 +379,20 @@ with them.`),
 			// Rollback must be able to release the lock even though the
 			// original command wanted to keep it.
 			e.KeepLock = false
-			if held, _ := state.Peek(e.StateDir); held != nil {
+			if held, _ := state.PeekIn(ctx, e.Stor()); held != nil {
 				e.Lock = &state.Lock{Info: *held}
 				lg.Plain("lock held for %s by %s", held.Target, held.Holder)
 			}
 			lg.Plain("rolling back %s %s (%d completed step(s))", st.Command, st.Target, len(st.CompletedSteps()))
-			if err := e.Confirm(cmd.Context(), fmt.Sprintf("About to roll back %s %s.", st.Command, st.Target)); err != nil {
+			if err := e.Confirm(ctx, fmt.Sprintf("About to roll back %s %s.", st.Command, st.Target)); err != nil {
 				return err
 			}
-			rbErr := r.Rollback(cmd.Context())
+			rbErr := r.Rollback(ctx)
 			if !e.Opts.DryRun {
-				if err := state.ForceRelease(e.StateDir); err != nil {
+				if err := state.ForceReleaseIn(ctx, e.Stor()); err != nil {
 					lg.Warnf("could not release the lock: %v", err)
 				}
-				if err := state.RemoveState(e.StateDir); err != nil {
+				if err := state.RemoveStateIn(ctx, e.Stor()); err != nil {
 					lg.Warnf("could not clear state.json: %v", err)
 				}
 			}
@@ -324,12 +415,12 @@ func (g *globals) newDoctorCmd() *cobra.Command {
 		Short: "Find and optionally clear leftovers from an interrupted maintenance",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, lg, err := g.newEnv("")
+			e, lg, err := g.newEnv(cmd.Context(), "")
 			if err != nil {
 				return err
 			}
 			defer lg.Close()
-			return runDoctor(cmd.Context(), e, fix)
+			return doctorRun(cmd.Context(), e, fix, g.force, g.runToken)
 		},
 	}
 	c.Flags().BoolVar(&fix, "fix", false, "clear what is found instead of only reporting it")
@@ -427,9 +518,32 @@ func (l leftover) report(ctx context.Context, lg *plog.Logger, fix bool) int {
 	return 1
 }
 
+// doctorFacts is what doctor learned about the lock and the run before it
+// decides what it may clear.
+type doctorFacts struct {
+	held *state.LockInfo
+	// raw is the lock file's bytes; with held == nil it is a lock that exists
+	// but cannot be read (empty, torn, hand-edited).
+	raw []byte
+	st  *state.State
+	// staleLock: a lock with no run behind it. corruptLock: a lock file that
+	// is not a lock.
+	staleLock, corruptLock bool
+	inProgress             bool
+	// alive: a recent heartbeat from another pvectl vouches for the lock.
+	alive bool
+	force bool
+	// heartbeatFresh: any recent heartbeat from another pvectl at all.
+	heartbeatFresh bool
+}
+
+// validNodeName is what an ha-manager command line may be built from.
+var validNodeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
+
 // doctorLeftovers lists what doctor looks for after the ceph flags, in the
 // order it reports them.
-func doctorLeftovers(e *plan.Env, held *state.LockInfo, st *state.State, staleLock, inProgress bool) []leftover {
+func doctorLeftovers(e *plan.Env, f doctorFacts) []leftover {
+	ctx := context.Background()
 	one := func(present bool) func(context.Context) ([]string, error) {
 		return func(context.Context) ([]string, error) {
 			if present {
@@ -438,6 +552,15 @@ func doctorLeftovers(e *plan.Env, held *state.LockInfo, st *state.State, staleLo
 			return nil, nil
 		}
 	}
+	// A lock of a run that is demonstrably still going is not doctor's to
+	// remove, with or without a run recorded.
+	releaseLock := func(ctx context.Context, _ string) error {
+		if f.alive && !f.force {
+			return fmt.Errorf("%w; pass --force if you know it is dead", state.ErrLockBusy)
+		}
+		return state.ForceReleaseIn(ctx, e.Stor())
+	}
+	_ = ctx
 	return []leftover{
 		{
 			label: "kubernetes   ",
@@ -475,28 +598,69 @@ func doctorLeftovers(e *plan.Env, held *state.LockInfo, st *state.State, staleLo
 			},
 			found: func(nodes []string) string { return strings.Join(nodes, " ") + " in HA maintenance" },
 			clean: "no node in HA maintenance",
-			fix:   func(ctx context.Context, n string) error { return e.PVE.SetHANodeMaintenance(ctx, n, false) },
+			fix: func(ctx context.Context, n string) error {
+				// The name came from the API; it goes onto a command line, so
+				// it must be a node of this cluster and nothing else.
+				if _, ok := e.Cfg.Nodes[n]; !ok || !validNodeName.MatchString(n) {
+					return fmt.Errorf("%q is not a node of this cluster; not touching it", n)
+				}
+				// Read the cluster first: off the cluster that is how the
+				// nodes that are down are kept out of the ones asked to run
+				// ha-manager.
+				_, _ = e.PVE.ClusterStatus(ctx)
+				return e.PVE.SetHANodeMaintenance(ctx, n, false)
+			},
 			doing: "ending maintenance on %s", done: "maintenance end requested for %s (HA moves its resources back)",
 		},
 		{
 			// a lock with no run behind it
 			label: "lock         ",
-			find:  one(staleLock),
+			find:  one(f.staleLock),
 			found: func([]string) string {
-				return fmt.Sprintf("held by %s for %s with no matching run", held.Holder, held.Target)
+				return fmt.Sprintf("held by %s for %s with no matching run", f.held.Holder, f.held.Target)
 			},
-			fix:   func(context.Context, string) error { return state.ForceRelease(e.StateDir) },
+			fix:   releaseLock,
+			doing: "release", done: "released",
+		},
+		{
+			// a lock file that is empty or torn: what a pvectl that died
+			// between creating it and writing it leaves, or a hand edit
+			label: "lock         ",
+			find:  one(f.corruptLock),
+			found: func([]string) string {
+				return fmt.Sprintf("unreadable (%d bytes%s): it is not a valid lock", len(f.raw), lockAge(e))
+			},
+			fix:   releaseLock,
 			doing: "release", done: "released",
 		},
 		{
 			label: "state.json   ",
-			find:  one(!inProgress && st != nil && st.Finished),
+			find:  one(!f.inProgress && f.st != nil && f.st.Finished),
 			found: func([]string) string {
-				return fmt.Sprintf("a finished %s %s run is still recorded", st.Command, st.Target)
+				return fmt.Sprintf("a finished %s %s run is still recorded", f.st.Command, f.st.Target)
 			},
 			uncounted: true,
-			fix:       func(context.Context, string) error { return state.RemoveState(e.StateDir) },
+			fix:       func(ctx context.Context, _ string) error { return state.RemoveStateIn(ctx, e.Stor()) },
 			doing:     "remove", done: "removed",
+		},
+		{
+			// What a write that died halfway leaves in the state directory. A
+			// run in progress may be writing one right now, so these are only
+			// touched when nobody is running and they are old.
+			label: "temp files   ",
+			find: func(ctx context.Context) ([]string, error) {
+				return e.Stor().StaleTemps(ctx, staleTempAge)
+			},
+			found: func(names []string) string {
+				return fmt.Sprintf("%d leftover temporary file(s) in %s: %s", len(names), e.Stor().Where(), strings.Join(names, " "))
+			},
+			fix: func(ctx context.Context, name string) error {
+				if f.heartbeatFresh && !f.force {
+					return fmt.Errorf("a pvectl is running (recent heartbeat); pass --force if you know it is dead")
+				}
+				return e.Stor().Remove(ctx, name)
+			},
+			doing: "remove %s", done: "removed %s",
 		},
 		{
 			// Offline nodes are reported, not fixed: starting one is a
@@ -517,24 +681,56 @@ func doctorLeftovers(e *plan.Env, held *state.LockInfo, st *state.State, staleLo
 	}
 }
 
+// staleTempAge is how old a leftover temporary file must be before doctor
+// calls it one.
+const staleTempAge = 10 * time.Minute
+
+func lockAge(e *plan.Env) string {
+	fi, err := e.Stor().Stat(context.Background(), "maintenance.lock")
+	if err != nil || !fi.Exists {
+		return ""
+	}
+	return ", written " + time.Since(fi.ModTime).Round(time.Second).String() + " ago"
+}
+
 func runDoctor(ctx context.Context, e *plan.Env, fix bool) error {
+	return doctorRun(ctx, e, fix, false, "")
+}
+
+// doctorRun is runDoctor with --force and this process's heartbeat token.
+func doctorRun(ctx context.Context, e *plan.Env, fix, force bool, runToken string) error {
 	lg := e.Log
 	lg.Plain("pvectl doctor (from %s)%s", e.Self, map[bool]string{true: " --fix", false: ""}[fix])
 	lg.Plain("")
 
-	held, _ := state.Peek(e.StateDir)
-	st, _ := state.LoadState(e.StateDir)
+	held, raw, _ := state.PeekRawIn(ctx, e.Stor())
+	st, _ := state.LoadStateIn(ctx, e.Stor())
+	hb, _ := state.ReadHeartbeat(ctx, e.Stor())
+	now := time.Now()
+	foreign := hb != nil && hb.Token != runToken
+	facts := doctorFacts{held: held, raw: raw, st: st, force: force}
+	facts.corruptLock = held == nil && raw != nil
 	// A lock paired with a run for the same node is an open maintenance
 	// window, even when that run finished: `shutdown node X` leaves the node
 	// off and the lock held until `start node X` closes it. A lock with no run
 	// behind it is a leftover from a crash between Acquire and the first state
 	// write, and clearing that is exactly what doctor is for.
-	staleLock := held != nil && (st == nil || st.Target != held.Target)
-	inProgress := (held != nil && !staleLock) || (st != nil && !st.Finished)
-	if inProgress {
+	facts.staleLock = held != nil && (st == nil || st.Target != held.Target)
+	facts.inProgress = (held != nil && !facts.staleLock) || (st != nil && !st.Finished)
+	facts.heartbeatFresh = foreign && hb.Age(now) <= state.DefaultHeartbeatMaxAge
+	switch {
+	case !foreign || raw == nil:
+	case held != nil:
+		facts.alive = hb.VouchesForLock(state.LockSum(raw), now, 0)
+	default:
+		facts.alive = facts.heartbeatFresh // no contents to compare: its age alone
+	}
+	if facts.inProgress {
 		lg.Plain("A maintenance is in progress; doctor will report but not touch anything.")
 		if held != nil {
 			lg.Plain("  lock: %s", held)
+		} else if facts.corruptLock {
+			lg.Plain("  lock: unreadable (%d bytes%s); `pvectl abort` releases it", len(raw), lockAge(e))
 		}
 		if st != nil {
 			lg.Plain("  state: %s", st.Summary())
@@ -542,6 +738,9 @@ func runDoctor(ctx context.Context, e *plan.Env, fix bool) error {
 		}
 		lg.Plain("")
 		fix = false
+	}
+	if facts.heartbeatFresh {
+		lg.Plain("  a pvectl is running: %s", hb)
 	}
 
 	found := 0
@@ -553,8 +752,17 @@ func runDoctor(ctx context.Context, e *plan.Env, fix bool) error {
 		found += doctorCephFlags(ctx, lg, e.PVE, e.Cfg.Cluster.CephFlags, flags, fix)
 	}
 
-	for _, l := range doctorLeftovers(e, held, st, staleLock, inProgress) {
+	for _, l := range doctorLeftovers(e, facts) {
 		found += l.report(ctx, lg, fix)
+	}
+
+	// The off-cluster host's own copies; nothing --fix can change.
+	for _, c := range plan.SyncChecks(ctx, e).Results {
+		tag := "[ok]  "
+		if c.Status != plan.Pass {
+			tag = "[warn]"
+		}
+		lg.Plain("%s %-13s: %s", tag, c.Name, c.Detail)
 	}
 
 	lg.Plain("")

@@ -16,6 +16,14 @@ import (
 // suggestions.
 
 func (g *globals) configNodeNames() []string {
+	// Off the cluster the node names are in the bastion's own settings. The
+	// definition itself is on the nodes, and a keystroke must never wait on
+	// ssh.
+	if !g.configExplicit {
+		if rt := g.quietRuntime(); rt != nil && rt.IsOffCluster() {
+			return rt.Off.NodeNames()
+		}
+	}
 	cfg, err := config.Load(g.configPath)
 	if err != nil {
 		return nil
