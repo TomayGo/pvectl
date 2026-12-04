@@ -560,6 +560,62 @@ func TestCheckRollingNotRunning(t *testing.T) {
 	}
 }
 
+// A store that cannot be read says nothing about whether a run is alive, so the
+// guards refuse -- unless --force -- where a missing or garbled heartbeat file
+// (a hint that is simply absent) lets them through.
+func TestHeartbeatGuardsRefuseWhenTheStoreCannotBeRead(t *testing.T) {
+	lock := []byte("lock")
+	checks := map[string]func(st Store, o LockOptions) error{
+		"CheckNotRunning": func(st Store, o LockOptions) error { return CheckNotRunning(ctx, st, lock, o) },
+		"CheckRollingNotRunning": func(st Store, o LockOptions) error {
+			return CheckRollingNotRunning(ctx, st, "bastion", o)
+		},
+	}
+	for name, check := range checks {
+		t.Run(name, func(t *testing.T) {
+			h := newHook(t)
+			h.failRead = errors.New("connection timed out")
+			err := check(h, LockOptions{})
+			if err == nil || !errors.Is(err, h.failRead) ||
+				!strings.Contains(err.Error(), "cannot tell whether a run is still going") ||
+				!strings.Contains(err.Error(), "--force") {
+				t.Fatalf("an unreadable store must refuse, naming --force; got %v", err)
+			}
+			if err := check(h, LockOptions{Force: true}); err != nil {
+				t.Errorf("--force must override: %v", err)
+			}
+			// What a readable store without a usable heartbeat does is unchanged.
+			ok := LocalStore{Dir: t.TempDir()}
+			if err := check(ok, LockOptions{}); err != nil {
+				t.Errorf("no heartbeat: %v", err)
+			}
+			_ = ok.WriteAtomic(ctx, heartbeatName, []byte("not json"))
+			if err := check(ok, LockOptions{}); err != nil {
+				t.Errorf("a garbled heartbeat is only a hint: %v", err)
+			}
+		})
+	}
+}
+
+// --force skips the read altogether, so a live heartbeat does not stop it either.
+func TestHeartbeatGuardsForceOverridesALiveHeartbeat(t *testing.T) {
+	st := LocalStore{Dir: t.TempDir()}
+	lock := []byte("lock")
+	putHeartbeat(t, st, Heartbeat{LockSum: LockSum(lock), Rolling: true, Holder: "bastion", Token: "A", PID: 5, Updated: time.Now()})
+	if err := CheckNotRunning(ctx, st, lock, LockOptions{RunToken: "B"}); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("setup: a live heartbeat must refuse: %v", err)
+	}
+	if err := CheckNotRunning(ctx, st, lock, LockOptions{RunToken: "B", Force: true}); err != nil {
+		t.Errorf("CheckNotRunning --force: %v", err)
+	}
+	if err := CheckRollingNotRunning(ctx, st, "bastion", LockOptions{RunToken: "B"}); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("setup: a live rolling heartbeat must refuse: %v", err)
+	}
+	if err := CheckRollingNotRunning(ctx, st, "bastion", LockOptions{RunToken: "B", Force: true}); err != nil {
+		t.Errorf("CheckRollingNotRunning --force: %v", err)
+	}
+}
+
 // ---------- the wrappers keep their old behaviour ----------
 
 func TestLegacyWrappersWriteAV029CompatibleLayout(t *testing.T) {

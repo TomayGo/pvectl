@@ -151,7 +151,13 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 	}
 	prog, err := state.LoadRollingIn(ctx, store)
 	if err != nil {
-		lg.Warnf("%v", err)
+		// An unreadable record is not an absent one: starting from the first
+		// node would redo nodes an earlier run already finished. Only
+		// --restart says that is wanted. (The guards below still apply.)
+		if !restart {
+			return fmt.Errorf("cannot tell whether a rolling run is in progress (reading rolling.json: %w); retry, or pass --restart to discard it and start from the first node", err)
+		}
+		lg.Warnf("ignoring unreadable rolling.json (--restart): %v", err)
 		prog = nil
 	}
 	if restart && prog != nil {

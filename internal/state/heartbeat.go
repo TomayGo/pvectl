@@ -99,12 +99,24 @@ func RemoveHeartbeat(ctx context.Context, st Store) error { return st.Remove(ctx
 // ErrRunning is returned when a lock's owner is demonstrably still running.
 var ErrRunning = ErrLockBusy
 
+func errHeartbeatUnreadable(err error) error {
+	return fmt.Errorf("cannot tell whether a run is still going (reading the heartbeat: %w); retry, or pass --force if you know it is dead", err)
+}
+
 // CheckNotRunning refuses when a recent heartbeat vouches for the lock file
-// whose bytes are raw -- unless the heartbeat is this process's own. A heartbeat
-// that cannot be read does not block: it is a hint, not a gate.
+// whose bytes are raw -- unless the heartbeat is this process's own, or o.Force
+// says the operator knows it is dead. A heartbeat that is missing or garbled
+// counts as none (it is only a hint), but a store that cannot be read at all
+// says nothing about whether a run is still going, so that refuses too.
 func CheckNotRunning(ctx context.Context, st Store, raw []byte, o LockOptions) error {
+	if o.Force {
+		return nil
+	}
 	hb, err := ReadHeartbeat(ctx, st)
-	if err != nil || hb == nil {
+	if err != nil {
+		return errHeartbeatUnreadable(err)
+	}
+	if hb == nil {
 		return nil
 	}
 	if o.RunToken != "" && hb.Token == o.RunToken {
@@ -120,8 +132,14 @@ func CheckNotRunning(ctx context.Context, st Store, raw []byte, o LockOptions) e
 // lock between its nodes: a recent rolling heartbeat from holder is a run in
 // progress.
 func CheckRollingNotRunning(ctx context.Context, st Store, holder string, o LockOptions) error {
+	if o.Force {
+		return nil
+	}
 	hb, err := ReadHeartbeat(ctx, st)
-	if err != nil || hb == nil {
+	if err != nil {
+		return errHeartbeatUnreadable(err)
+	}
+	if hb == nil {
 		return nil
 	}
 	if o.RunToken != "" && hb.Token == o.RunToken {
