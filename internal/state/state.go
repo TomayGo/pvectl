@@ -135,11 +135,17 @@ func AcquireIn(ctx context.Context, st Store, holder, target, command string, o 
 		Holder: holder, Target: target, Command: command, PID: os.Getpid(), Started: time.Now(),
 		Schema: 2, Token: NewToken(), Kind: o.Kind, Host: o.Host,
 	}
-	if v, ok := st.(Viaer); ok {
-		info.Via = v.Via()
+	// The bytes are built again before each attempt: Via says which node the
+	// create goes to, and an attempt that found the first node dead goes to
+	// another. The token stays, so a create that did happen is still ours.
+	encode := func() []byte {
+		if v, ok := st.(Viaer); ok {
+			info.Via = v.Via()
+		}
+		b, _ := json.MarshalIndent(info, "", "  ")
+		return append(b, '\n')
 	}
-	b, _ := json.MarshalIndent(info, "", "  ")
-	b = append(b, '\n')
+	b := encode()
 
 	const attempts = 3
 	for i := 0; i < attempts; i++ {
@@ -157,6 +163,7 @@ func AcquireIn(ctx context.Context, st Store, holder, target, command string, o 
 					"and `pvectl doctor --fix` removes it", rerr, err, info.Token)
 			}
 			if raw == nil {
+				b = encode()
 				continue // it never happened: ask again
 			}
 			var got LockInfo

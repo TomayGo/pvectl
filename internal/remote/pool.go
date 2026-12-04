@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ type Pool struct {
 
 	mu      sync.Mutex
 	sticky  string
+	failed  map[string]bool // nodes whose last run did not give a decided answer
 	online  map[string]bool // nil: unknown
 	exclude map[string]bool
 }
@@ -93,6 +95,28 @@ func (p *Pool) Remember(node string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.sticky = node
+	delete(p.failed, node)
+}
+
+// note records how a run on h went. A node that did not give a decided answer
+// stops being the sticky one and goes to the back of the line until it does:
+// the next operation must not wait out the same dead connection again before
+// it reaches a node that works.
+func (p *Pool) note(h Host, c Class) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch c {
+	case Decided:
+		delete(p.failed, h.Name)
+	case Ambiguous, Failed:
+		if p.failed == nil {
+			p.failed = map[string]bool{}
+		}
+		p.failed[h.Name] = true
+		if p.sticky == h.Name {
+			p.sticky = ""
+		}
+	}
 }
 
 // Sticky is the node last remembered, or "".
@@ -103,7 +127,7 @@ func (p *Pool) Sticky() string {
 }
 
 // Candidates lists the hosts to try, best first: the remembered one, then the
-// configured order. Nodes excluded by SetExclude or by exclude, and nodes the
+// configured order, with the nodes that last failed after the rest. Nodes excluded by SetExclude or by exclude, and nodes the
 // cluster reported offline, are left out -- unless that would leave nothing,
 // in which case the offline report is disregarded (it may be stale).
 func (p *Pool) Candidates(exclude ...string) []Host {
@@ -128,6 +152,8 @@ func (p *Pool) Candidates(exclude ...string) []Host {
 				out = append(out, h)
 			}
 		}
+		// Stable: the nodes that last failed go after the rest.
+		sort.SliceStable(out, func(i, j int) bool { return !p.failed[out[i].Name] && p.failed[out[j].Name] })
 		return out
 	}
 	if out := pick(true); len(out) > 0 {
@@ -199,12 +225,16 @@ type Result struct {
 const markerPrefix = "PVECTL-"
 
 // ParseMarker splits stdout into the marker on its first line and the rest.
-// Only the first newline splits, so a body may contain any bytes.
+// Only the first newline splits, so a body may contain any bytes. The marker
+// line must be complete: output cut off before its newline is not a marker.
 func ParseMarker(stdout []byte) (marker string, body []byte, ok bool) {
 	if !bytes.HasPrefix(stdout, []byte(markerPrefix)) {
 		return "", nil, false
 	}
-	line, rest, _ := bytes.Cut(stdout, []byte("\n"))
+	line, rest, found := bytes.Cut(stdout, []byte("\n"))
+	if !found {
+		return "", nil, false
+	}
 	return strings.TrimRight(string(line), "\r"), rest, true
 }
 
@@ -213,6 +243,12 @@ type exitCoder interface{ ExitCode() int }
 // RunOn runs script on host h with stdin as input and classifies the outcome.
 // The operation is bounded by the pool's OpTimeout.
 func (p *Pool) RunOn(ctx context.Context, h Host, script string, stdin []byte) Result {
+	res := p.runOn(ctx, h, script, stdin)
+	p.note(h, res.Class)
+	return res
+}
+
+func (p *Pool) runOn(ctx context.Context, h Host, script string, stdin []byte) Result {
 	res := Result{Where: h.Name}
 	octx, cancel := context.WithTimeout(ctx, p.timeout())
 	defer cancel()
@@ -229,6 +265,16 @@ func (p *Pool) RunOn(ctx context.Context, h Host, script string, stdin []byte) R
 	var se *StartError
 	if errors.As(err, &se) {
 		res.Class, res.Err = Fatal, fmt.Errorf("ssh %s: %w", h.Name, se.Err)
+		return res
+	}
+	// The operation's own deadline: whatever status the killed ssh left behind
+	// (Linux says -1, Windows says 1), it was cut off, not finished.
+	if octx.Err() != nil {
+		res.Class = Ambiguous
+		if err == nil {
+			err = octx.Err()
+		}
+		res.Err = fmt.Errorf("ssh %s: %w (timed out after %s)%s", h.Name, err, p.timeout(), stderrSuffix(stderr))
 		return res
 	}
 	var ec exitCoder

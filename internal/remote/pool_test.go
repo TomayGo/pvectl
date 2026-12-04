@@ -110,7 +110,7 @@ func TestParseMarker(t *testing.T) {
 	}{
 		{"PVECTL-OK\nhello\nworld\n", "PVECTL-OK", "hello\nworld\n", true},
 		{"PVECTL-NOENT\n", "PVECTL-NOENT", "", true},
-		{"PVECTL-OK", "PVECTL-OK", "", true},
+		{"PVECTL-OK", "", "", false}, // cut off before the end of the marker line
 		{"PVECTL-OK\r\nx", "PVECTL-OK", "x", true},
 		{"PVECTL-OK\n\nPVECTL-MISMATCH\n", "PVECTL-OK", "\nPVECTL-MISMATCH\n", true},
 		{"", "", "", false},
@@ -218,6 +218,79 @@ func TestRunOnClassification(t *testing.T) {
 				t.Errorf("Err %v for class %v", r.Err, r.Class)
 			}
 		})
+	}
+}
+
+// A run killed by the operation's own deadline was cut off, whatever status
+// the killed process left behind: Linux reports -1, Windows reports 1, which
+// would otherwise read as "the script ran and failed".
+func TestRunOnTimeoutIsAmbiguousWhateverTheExitStatus(t *testing.T) {
+	for _, code := range []int{-1, 1, 255, 0} {
+		sr := &scriptedRunner{answer: func(string, []byte) (string, string, error) {
+			time.Sleep(60 * time.Millisecond) // outlast the 10ms deadline
+			if code == 0 {
+				return "", "", nil
+			}
+			return "", "", exitErr(code)
+		}}
+		p := NewPool([]Host{{"pve-1", "192.0.2.79"}}, SSHOptions{User: "root"}, sr, 10*time.Millisecond)
+		r := p.RunOn(context.Background(), p.Hosts[0], "x", nil)
+		if r.Class != Ambiguous || r.Err == nil {
+			t.Errorf("exit %d after the deadline: class=%v err=%v, want ambiguous", code, r.Class, r.Err)
+		}
+	}
+}
+
+// Output that stops before the end of the marker line is not a marker, even
+// when ssh exited cleanly: the script may not have run to the end.
+func TestRunOnTruncatedMarkerLineIsNotDecided(t *testing.T) {
+	for _, out := range []string{"PVECTL-OK", "PVECTL-NOE", "PVECTL-"} {
+		p, _ := poolWith(func(string, []byte) (string, string, error) { return out, "", nil })
+		if r := p.RunOn(context.Background(), p.Hosts[0], "x", nil); r.Class != Ambiguous {
+			t.Errorf("%q: class %v, want ambiguous", out, r.Class)
+		}
+	}
+}
+
+// A node that did not answer is not asked first next time: the sticky choice
+// is dropped and the node goes to the back, so the next operation does not
+// wait out the same dead connection before it reaches one that works.
+func TestAFailedNodeStopsBeingStickyAndGoesLast(t *testing.T) {
+	down := map[string]bool{}
+	p, _ := poolWith(func(h string, _ []byte) (string, string, error) {
+		if down[h] {
+			return "", "", exitErr(255)
+		}
+		return "PVECTL-OK\n", "", nil
+	})
+	p.Remember("pve-1")
+	if r := p.RunOn(context.Background(), p.Hosts[0], "x", nil); r.Class != Decided {
+		t.Fatal(r.Err)
+	}
+	down["root@192.0.2.79"] = true // pve-1 hangs from now on
+	if r := p.RunOn(context.Background(), p.Hosts[0], "x", nil); r.Class != Ambiguous {
+		t.Fatalf("class %v", r.Class)
+	}
+	if got := p.Sticky(); got != "" {
+		t.Errorf("sticky %q after a failed run on it", got)
+	}
+	if got := names(p.Candidates()); !reflect.DeepEqual(got, []string{"pve-2", "pve-3", "pve-1"}) {
+		t.Errorf("candidates %v: the failed node must come last", got)
+	}
+	// It comes back once it answers.
+	down["root@192.0.2.79"] = false
+	if r := p.RunOn(context.Background(), p.Hosts[0], "x", nil); r.Class != Decided {
+		t.Fatal(r.Err)
+	}
+	if got := names(p.Candidates()); !reflect.DeepEqual(got, []string{"pve-1", "pve-2", "pve-3"}) {
+		t.Errorf("candidates %v after it recovered", got)
+	}
+	// A cancelled run says nothing about the node.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p.RunOn(ctx, p.Hosts[1], "x", nil)
+	if got := names(p.Candidates()); !reflect.DeepEqual(got, []string{"pve-1", "pve-2", "pve-3"}) {
+		t.Errorf("candidates %v after a cancelled run", got)
 	}
 }
 
