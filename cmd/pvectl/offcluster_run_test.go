@@ -1073,3 +1073,83 @@ func TestStatusExplainsAnUnreadableLock(t *testing.T) {
 		t.Errorf("status:\n%s", got)
 	}
 }
+
+// A rolling run must not slip into the middle of a single-node operation that
+// is alive: its first node would adopt that very lock. And it must not replace
+// that operation's heartbeat on the way to finding out.
+func TestRollingDoesNotBargeIntoALiveSingleNodeRun(t *testing.T) {
+	for _, offCluster := range []bool{true, false} {
+		name := "in-cluster"
+		if offCluster {
+			name = "off-cluster"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			var run func(args ...string) error
+			var st state.Store
+			var order *[]string
+			var o *offCLI
+			if offCluster {
+				o = newOffCLI(t, w)
+				h := &rollingHarness{}
+				h.install(o.g)
+				run, st, order = o.run, o.store(), &h.order
+			} else {
+				c := newCLI(t, w)
+				h := &rollingHarness{}
+				h.install(c.g)
+				run, st, order = c.run, state.LocalStore{Dir: c.stateDir}, &h.order
+			}
+			t.Setenv("TMUX", "x")
+			// node-c, the first of the rolling order, is being rebooted by someone else.
+			ctx := context.Background()
+			if _, err := state.AcquireIn(ctx, st, "node-b", "node-c", "reboot", state.LockOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := st.Read(ctx, "maintenance.lock")
+			hb := state.Heartbeat{LockSum: state.LockSum(raw), Token: "the-live-one", Holder: "node-b", PID: 4242,
+				Command: "reboot", Target: "node-c", Updated: time.Now()}
+			b, _ := json.Marshal(hb)
+			if err := st.WriteAtomic(ctx, "heartbeat.json", b); err != nil {
+				t.Fatal(err)
+			}
+			err := run("rolling", "reboot", "cluster", "--yes")
+			if !errors.Is(err, state.ErrLockBusy) || !strings.Contains(err.Error(), "pid 4242") {
+				t.Fatalf("got %v", err)
+			}
+			if len(*order) != 0 {
+				t.Errorf("a node was touched: %v", *order)
+			}
+			if got, _ := state.ReadHeartbeat(ctx, st); got == nil || got.Token != "the-live-one" {
+				t.Errorf("the live run's heartbeat was replaced or removed: %+v", got)
+			}
+			if l, _ := state.PeekIn(ctx, st); l == nil || l.Holder != "node-b" {
+				t.Errorf("the live run's lock was disturbed: %+v", l)
+			}
+			// --force is the way through, after which the first node's own
+			// operation would adopt the lock (here, the stubbed node run does not).
+			if err := run("rolling", "reboot", "cluster", "--yes", "--force"); err != nil {
+				t.Fatalf("--force: %v", err)
+			}
+		})
+	}
+}
+
+// The same goes for a plain `reboot node`, whose lock is for another node.
+func TestSingleNodeRunDoesNotDisturbAnotherRunsHeartbeat(t *testing.T) {
+	w := newWorld(t)
+	w.healthy()
+	o := newOffCLI(t, w)
+	ctx := context.Background()
+	if _, err := state.AcquireIn(ctx, o.store(), "node-b", "node-c", "reboot", state.LockOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	putHeartbeat(t, o, state.Heartbeat{LockSum: lockSumOf(t, o), Token: "the-live-one", Holder: "node-b", PID: 4242, Command: "reboot", Target: "node-c"})
+	err := o.run("maint", "enter", "node", "node-a", "--yes")
+	if !errors.Is(err, state.ErrLocked) {
+		t.Fatalf("a second node must be refused by the lock: %v", err)
+	}
+	if hb, _ := state.ReadHeartbeat(ctx, o.store()); hb == nil || hb.Token != "the-live-one" {
+		t.Errorf("the other run's heartbeat was removed or replaced: %+v", hb)
+	}
+}

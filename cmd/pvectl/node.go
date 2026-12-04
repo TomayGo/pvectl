@@ -215,8 +215,8 @@ func (g *globals) runNodeOp(ctx context.Context, target, command string, fromRol
 	if err := r.Run(ctx); err != nil {
 		return err
 	}
+	g.dropLock() // before the release: the heartbeat must not look for a lock that is going
 	closeRun(e, command, target, fromRolling)
-	g.dropLock()
 	e.Log.Plain("")
 	e.Log.Plain("%s %s completed in %s.", command, target, elapsed(start))
 	if plan.KeepsLockOnSuccess(command) {

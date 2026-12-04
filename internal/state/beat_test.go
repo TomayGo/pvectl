@@ -240,3 +240,53 @@ func TestBeaterCancelledParentStopsIt(t *testing.T) {
 		}
 	})
 }
+
+// Dropping the lock before releasing it is what the commands do: the heartbeat
+// must not then warn that the lock file is gone.
+func TestBeaterDroppedBeforeReleaseSaysNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := LocalStore{Dir: t.TempDir()}
+		w := &warnings{}
+		b := StartBeat(context.Background(), BeatConfig{Store: st, Interval: 30 * time.Second, Holder: "bastion", Warn: w.Warn})
+		l, _ := AcquireIn(ctx, st, "bastion", "pve-2", "reboot", LockOptions{})
+		b.HoldLock(l, "reboot", "pve-2")
+		b.DropLock()
+		if err := l.Release(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(95 * time.Second)
+		synctest.Wait()
+		b.Stop()
+		if got := w.all(); len(got) != 0 || b.Lost() {
+			t.Errorf("warnings %v, lost %v", got, b.Lost())
+		}
+	})
+}
+
+// The beater works from a copy of the lock's identity, so the main goroutine
+// releasing the Lock (which clears it) cannot make the beater read it.
+func TestLockSnapshotIsIndependentOfTheLock(t *testing.T) {
+	st := LocalStore{Dir: t.TempDir()}
+	l, _ := AcquireIn(ctx, st, "bastion", "pve-2", "reboot", LockOptions{})
+	snap := l.Snapshot()
+	sum := l.Sum()
+	if snap == nil || snap.Sum() != sum {
+		t.Fatalf("snapshot %v, sum %s", snap, sum)
+	}
+	if err := l.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Sum() != sum {
+		t.Error("the snapshot changed when the lock was released")
+	}
+	if err := snap.Check(ctx); !errors.Is(err, ErrLockLost) {
+		t.Errorf("a released lock fails the snapshot's check: %v", err)
+	}
+	if (*Lock)(nil).Snapshot() != nil || (&Lock{}).Snapshot() != nil {
+		t.Error("a lock with no file has no snapshot")
+	}
+	var nilSnap *LockSnapshot
+	if nilSnap.Sum() != "" || nilSnap.Check(ctx) != nil {
+		t.Error("a nil snapshot is inert")
+	}
+}

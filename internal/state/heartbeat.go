@@ -157,7 +157,7 @@ type Beater struct {
 	done   chan struct{}
 
 	mu       sync.Mutex
-	lock     *Lock
+	lock     *LockSnapshot
 	rolling  bool
 	command  string
 	target   string
@@ -207,7 +207,7 @@ func (b *Beater) Token() string { return b.token }
 // the next heartbeat (immediately).
 func (b *Beater) HoldLock(l *Lock, command, target string) {
 	b.mu.Lock()
-	b.lock, b.rolling, b.command, b.target, b.lost = l, false, command, target, false
+	b.lock, b.rolling, b.command, b.target, b.lost = l.Snapshot(), false, command, target, false
 	b.mu.Unlock()
 	b.beat(context.Background())
 }
@@ -251,7 +251,7 @@ func (b *Beater) beat(ctx context.Context) {
 	}
 	hb := Heartbeat{Token: b.token, Holder: b.cfg.Holder, Host: b.cfg.Host, PID: os.Getpid(),
 		Command: command, Target: target, Rolling: rolling, Updated: time.Now()}
-	if l.Held() {
+	if l != nil {
 		// Before vouching for the lock, make sure it is still ours. A run
 		// whose lock was force-released and taken by another must not go on
 		// writing over the new owner's heartbeat.

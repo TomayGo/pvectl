@@ -300,10 +300,12 @@ const (
 		`if ($!{EEXIST}) { print "PVECTL-EXIST\n"; exit 0 } print STDERR "create $p: $!\n"; exit 2 } ` +
 		`binmode F; my $w=$p; ` + perlWriteLoop + `print "PVECTL-OK\n";`
 
-	// Read: args path. NOENT, or OK followed by the contents.
+	// Read: args path. NOENT, or "OK <sha256 of the contents>" followed by the
+	// contents -- the digest is how a body cut short by a dropped connection is
+	// told from a whole one.
 	perlRead = `my ($p)=@ARGV; ` +
 		`unless (open(F,"<",$p)) { if ($!{ENOENT}) { print "PVECTL-NOENT\n"; exit 0 } print STDERR "open $p: $!\n"; exit 2 } ` +
-		`binmode F; local $/; my $d=<F>; close F; $d="" unless defined $d; binmode STDOUT; print "PVECTL-OK\n"; print $d;`
+		`binmode F; local $/; my $d=<F>; close F; $d="" unless defined $d; binmode STDOUT; print "PVECTL-OK ".sha256_hex($d)."\n"; print $d;`
 
 	// WriteAtomic: args path sha256 tmp. BADINPUT or OK.
 	perlWrite = `binmode STDIN; local $/; my $d=<STDIN>; $d="" unless defined $d; my ($p,$want,$w)=@ARGV; ` +
@@ -353,10 +355,21 @@ func hex(b [32]byte) string { return hexenc.EncodeToString(b[:]) }
 // outcome is unknown is skipped too when the script is idempotent; otherwise
 // that is the answer, ErrAmbiguous, and the caller works out what happened.
 func (s *SSHStore) try(ctx context.Context, what, script string, stdin []byte, idempotent bool) (remote.Result, error) {
+	return s.tryVerified(ctx, what, script, stdin, idempotent, nil)
+}
+
+// tryVerified is try with a check on a decided reply. A reply that fails it is
+// treated as an attempt whose outcome is unknown.
+func (s *SSHStore) tryVerified(ctx context.Context, what, script string, stdin []byte, idempotent bool, verify func(remote.Result) error) (remote.Result, error) {
 	var fails []string
 	ambiguous := false
 	for _, h := range s.Pool.Candidates(s.exclude()...) {
 		r := s.Pool.RunOn(ctx, h, script, stdin)
+		if r.Class == remote.Decided && verify != nil {
+			if err := verify(r); err != nil {
+				r.Class, r.Err = remote.Ambiguous, err
+			}
+		}
 		switch r.Class {
 		case remote.Decided:
 			s.Pool.Remember(h.Name)
@@ -410,20 +423,28 @@ func (s *SSHStore) Read(ctx context.Context, name string) ([]byte, error) {
 	if err := checkName(name); err != nil {
 		return nil, err
 	}
-	r, err := s.try(ctx, "read "+name, readScript(perlRead, s.file(name)), nil, true)
+	r, err := s.tryVerified(ctx, "read "+name, readScript(perlRead, s.file(name)), nil, true, func(r remote.Result) error {
+		if r.Marker == "PVECTL-NOENT" {
+			return nil
+		}
+		// The body must hash to what the marker says it does: a connection
+		// that dropped after the marker line would otherwise hand back half a
+		// file as if it were the whole.
+		if want, ok := strings.CutPrefix(r.Marker, "PVECTL-OK "); ok && hex(sum(r.Body)) == want {
+			return nil
+		}
+		return fmt.Errorf("the contents of %s arrived damaged or cut short", name)
+	})
 	if err != nil {
 		return nil, err
 	}
-	switch r.Marker {
-	case "PVECTL-NOENT":
+	if r.Marker == "PVECTL-NOENT" {
 		return nil, nil
-	case "PVECTL-OK":
-		if r.Body == nil {
-			return []byte{}, nil
-		}
-		return r.Body, nil
 	}
-	return nil, fmt.Errorf("read %s: unexpected reply %q", name, r.Marker)
+	if r.Body == nil {
+		return []byte{}, nil
+	}
+	return r.Body, nil
 }
 
 func (s *SSHStore) nonce() string {

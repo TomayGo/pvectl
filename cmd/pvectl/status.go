@@ -323,8 +323,8 @@ taken over without --force.`),
 			}
 			// A rolling reboot that was rescued with `resume` still has to
 			// close its entry, or the next roll reboots this node again.
-			closeRun(e, st.Command, st.Target, false)
 			g.dropLock()
+			closeRun(e, st.Command, st.Target, false)
 			lg.Plain("")
 			lg.Plain("resume completed in %s.", elapsed(start))
 			return nil

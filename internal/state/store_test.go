@@ -421,7 +421,7 @@ func TestSSHStoreIdempotentOpsFallThroughAmbiguity(t *testing.T) {
 		if len(seen) == 1 {
 			return remotetest.Result{Err: remotetest.Exit(255)}
 		}
-		return remotetest.Result{Stdout: "PVECTL-OK\nbody"}
+		return remotetest.Result{Stdout: okBody("body")}
 	})
 	b, err := st.Read(ctx, "state.json")
 	if err != nil || string(b) != "body" || len(seen) != 2 {
@@ -532,5 +532,51 @@ func TestRemoveTakesTempFileNamesAndNothingOddly(t *testing.T) {
 				t.Errorf("%T Remove(%q) was accepted", s, n)
 			}
 		}
+	}
+}
+
+// okBody is what a Read replies: the marker with the body's digest, then the body.
+func okBody(body string) string { return "PVECTL-OK " + hex(sum([]byte(body))) + "\n" + body }
+
+// A body cut short after the marker line must not be taken for the file.
+func TestSSHStoreReadRejectsATruncatedBody(t *testing.T) {
+	whole := "{\"holder\": \"bastion\"}\n"
+	var seen []string
+	st, _ := fake(func(c remotetest.Call) remotetest.Result {
+		host := c.Args[len(c.Args)-2]
+		seen = append(seen, host)
+		switch host {
+		case "root@192.0.2.79":
+			// the connection died after half the body
+			return remotetest.Result{Stdout: "PVECTL-OK " + hex(sum([]byte(whole))) + "\n" + whole[:7], Err: remotetest.Exit(255)}
+		case "root@192.0.2.80":
+			// a marker without a digest is not trusted either
+			return remotetest.Result{Stdout: "PVECTL-OK\n" + whole}
+		}
+		return remotetest.Result{Stdout: okBody(whole)}
+	})
+	got, err := st.Read(ctx, "maintenance.lock")
+	if err != nil || string(got) != whole {
+		t.Fatalf("Read = %q, %v", got, err)
+	}
+	if len(seen) != 3 {
+		t.Errorf("nodes asked %v: the two damaged replies must each be passed over", seen)
+	}
+	// If every node's reply is damaged the read fails, as ambiguous -- it is
+	// never answered with half a file.
+	st2, _ := fake(func(remotetest.Call) remotetest.Result {
+		return remotetest.Result{Stdout: "PVECTL-OK " + hex(sum([]byte(whole))) + "\n" + whole[:3]}
+	})
+	if b, err := st2.Read(ctx, "maintenance.lock"); err == nil || b != nil || !errors.Is(err, ErrAmbiguous) {
+		t.Errorf("Read of only damaged replies = %q, %v", b, err)
+	}
+	// Whole replies, including an empty file, are fine.
+	st3, _ := fake(func(remotetest.Call) remotetest.Result { return remotetest.Result{Stdout: okBody("")} })
+	if b, err := st3.Read(ctx, "x"); err != nil || b == nil || len(b) != 0 {
+		t.Errorf("empty file: %q, %v", b, err)
+	}
+	st4, _ := fake(func(remotetest.Call) remotetest.Result { return remotetest.Result{Stdout: "PVECTL-NOENT\n"} })
+	if b, err := st4.Read(ctx, "x"); err != nil || b != nil {
+		t.Errorf("missing file: %q, %v", b, err)
 	}
 }

@@ -224,14 +224,18 @@ func (l *Lock) Check(ctx context.Context) error {
 	if !l.Held() {
 		return nil
 	}
-	raw, err := l.store.Read(ctx, lockName)
+	return checkLock(ctx, l.store, l.sum)
+}
+
+func checkLock(ctx context.Context, store Store, want [32]byte) error {
+	raw, err := store.Read(ctx, lockName)
 	if err != nil {
 		return err
 	}
 	if raw == nil {
 		return fmt.Errorf("%w: the lock file is gone", ErrLockLost)
 	}
-	if sum(raw) != l.sum {
+	if sum(raw) != want {
 		var now LockInfo
 		if json.Unmarshal(raw, &now) == nil {
 			return fmt.Errorf("%w: it is now held by %s for %s (%s)", ErrLockLost, now.Holder, now.Target, now.Command)
@@ -239,6 +243,39 @@ func (l *Lock) Check(ctx context.Context) error {
 		return fmt.Errorf("%w: the lock file was replaced by something unreadable", ErrLockLost)
 	}
 	return nil
+}
+
+// LockSnapshot is the part of a Lock another goroutine may use: where it is
+// and which bytes make it ours, copied by value. The heartbeat goroutine holds
+// one, so it never touches the Lock itself, which the main goroutine
+// releases.
+type LockSnapshot struct {
+	store Store
+	sum   [32]byte
+}
+
+// Snapshot copies the lock's identity; nil for a lock not backed by a file.
+func (l *Lock) Snapshot() *LockSnapshot {
+	if !l.Held() {
+		return nil
+	}
+	return &LockSnapshot{store: l.store, sum: l.sum}
+}
+
+// Sum is the hex SHA-256 the lock file must have.
+func (s *LockSnapshot) Sum() string {
+	if s == nil {
+		return ""
+	}
+	return hex(s.sum)
+}
+
+// Check is Lock.Check on the snapshot.
+func (s *LockSnapshot) Check(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	return checkLock(ctx, s.store, s.sum)
 }
 
 // Peek reads the current lock holder in a local directory, or (nil, nil) if

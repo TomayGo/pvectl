@@ -226,6 +226,15 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 				strings.Join(report.Failures(), ", "))
 		}
 	}
+	// Before this run writes a heartbeat of its own, which would replace the
+	// one of a pvectl that is working on a node right now: the lock a
+	// single-node operation holds is exactly what the first node of this run
+	// would otherwise adopt.
+	if !g.opts.DryRun {
+		if err := g.refuseIfRunning(ctx, store); err != nil {
+			return err
+		}
+	}
 	beatEnv := gate
 	if beatEnv == nil {
 		beatEnv = &plan.Env{Self: label, Host: rt, Log: lg, Opts: g.opts, Store: store, StateDir: g.stateDir}
