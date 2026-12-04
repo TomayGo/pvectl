@@ -162,6 +162,36 @@ func TestWaitHAQuietAQuietLookFollowedByABusyOneStartsOver(t *testing.T) {
 	})
 }
 
+// A look that could not be made is a stretch in which nothing was seen. A quiet
+// look before it and another after it are not "quiet twice in a row": the
+// count starts again after the blind spot.
+func TestWaitHAQuietABlindLookBetweenTwoQuietOnesStartsOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		te := newTestEnv(t, CmdReboot)
+		te.pve.JSON("GET", "/cluster/status", clusterStatusJSON("pve-1", "pve-2", "pve-3"))
+		n := 0
+		te.pve.Handle("GET", haStatusPath, func(pvetest.Request) (any, error) {
+			n++
+			if n == 2 || n == 3 { // the second look fails on both endpoints
+				return nil, &pvetest.Error{Status: 502, Message: "bad gateway"}
+			}
+			return rawJSON(quietStatus()), nil
+		})
+		for _, node := range []string{"pve-1", "pve-2", "pve-3"} {
+			te.pve.JSON("GET", "/nodes/"+node+"/tasks", `[]`)
+		}
+		te.pve.JSON("GET", "/cluster/ha/rules", `[]`)
+		start := time.Now()
+		if err := WaitHAQuiet(context.Background(), te.Env, "", 10*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		// quiet at 0, blind at 5, quiet at 10 (the clock restarts), second quiet at 25.
+		if d := time.Since(start); d != 25*time.Second {
+			t.Errorf("took %v, want 25 s: the quiet look before the blind one must not count", d)
+		}
+	})
+}
+
 func TestWaitHAQuietTimesOutNamingWhatIsStillGoingOn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		te := newTestEnv(t, CmdReboot)

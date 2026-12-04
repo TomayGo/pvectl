@@ -45,16 +45,22 @@ func WaitHAQuiet(ctx context.Context, e *Env, node string, timeout time.Duration
 		quiet      bool
 	)
 	tol := &transient{e: e, what: "waiting for HA to settle"}
+	// A look that fails is a stretch in which nothing was seen: a quiet look
+	// before it and another after it are not two looks in a row.
+	blind := func(err error) error {
+		firstQuiet = time.Time{}
+		return tol.failed(ctx, err)
+	}
 	wait := poll.Within(haQuietEvery, timeout)
 	wait.BeforeSleep = func() { e.Log.Debugf("waiting for HA to settle: %s", strings.Join(unmet, "; ")) }
 	err := wait.Until(ctx, func() (bool, error) {
 		ms, err := e.PVE.HAManagerStatus(ctx)
 		if err != nil {
-			return false, tol.failed(ctx, err)
+			return false, blind(err)
 		}
 		cs, err := e.PVE.ClusterStatus(ctx)
 		if err != nil {
-			return false, tol.failed(ctx, err)
+			return false, blind(err)
 		}
 		var busy []string
 		for _, s := range ms.Services() {
@@ -70,7 +76,7 @@ func WaitHAQuiet(ctx context.Context, e *Env, node string, timeout time.Duration
 		for _, n := range cs.Online {
 			tasks, err := e.PVE.RunningTasks(ctx, n)
 			if err != nil {
-				return false, tol.failed(ctx, err)
+				return false, blind(err)
 			}
 			for _, t := range tasks {
 				if migrationTasks[t.Type] {
