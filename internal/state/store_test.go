@@ -491,15 +491,74 @@ func TestSSHStoreBadInputIsRetriedThenGivesUp(t *testing.T) {
 
 func TestSSHStoreStatParsing(t *testing.T) {
 	st, _ := fake(func(remotetest.Call) remotetest.Result {
-		return remotetest.Result{Stdout: "PVECTL-OK\n12 1700000000\n"}
+		return remotetest.Result{Stdout: okBody("12 1700000000\n")}
 	})
 	fi, err := st.Stat(ctx, "maintenance.lock")
 	if err != nil || !fi.Exists || fi.Size != 12 || fi.ModTime.Unix() != 1700000000 {
 		t.Errorf("%+v %v", fi, err)
 	}
-	st2, _ := fake(func(remotetest.Call) remotetest.Result { return remotetest.Result{Stdout: "PVECTL-OK\ngarbage\n"} })
+	st2, _ := fake(func(remotetest.Call) remotetest.Result { return remotetest.Result{Stdout: okBody("garbage\n")} })
 	if _, err := st2.Stat(ctx, "x"); err == nil {
 		t.Error("garbage must be an error")
+	}
+}
+
+// A stat or a listing cut short by a dropped connection must be passed over
+// like a damaged read: a timestamp cut after two digits is a file from 1970,
+// and a list cut after the first leftover would let doctor delete a temporary
+// file that is being written right now.
+func TestSSHStoreStatAndTempsRejectDamagedReplies(t *testing.T) {
+	whole := "12 1700000000\n"
+	var seen []string
+	st, _ := fake(func(c remotetest.Call) remotetest.Result {
+		host := c.Args[len(c.Args)-2]
+		seen = append(seen, host)
+		switch host {
+		case "root@192.0.2.79":
+			return remotetest.Result{Stdout: "PVECTL-OK " + hex(sum([]byte(whole))) + "\n12 17", Err: remotetest.Exit(255)}
+		case "root@192.0.2.80":
+			return remotetest.Result{Stdout: "PVECTL-OK\n" + whole} // no digest
+		}
+		return remotetest.Result{Stdout: okBody(whole)}
+	})
+	fi, err := st.Stat(ctx, "maintenance.lock")
+	if err != nil || fi.ModTime.Unix() != 1700000000 || len(seen) != 3 {
+		t.Fatalf("Stat = %+v, %v after asking %v", fi, err, seen)
+	}
+
+	list := ".a.tmp.1\n.b.tmp.2\n"
+	seen = nil
+	st2, _ := fake(func(c remotetest.Call) remotetest.Result {
+		host := c.Args[len(c.Args)-2]
+		seen = append(seen, host)
+		if host == "root@192.0.2.79" {
+			// cut after the first name
+			return remotetest.Result{Stdout: "PVECTL-OK " + hex(sum([]byte(list))) + "\n.a.tmp.1\n", Err: remotetest.Exit(255)}
+		}
+		return remotetest.Result{Stdout: okBody(list)}
+	})
+	got, err := st2.StaleTemps(ctx, time.Minute)
+	if err != nil || !reflect.DeepEqual(got, []string{".a.tmp.1", ".b.tmp.2"}) || len(seen) != 2 {
+		t.Fatalf("StaleTemps = %v, %v after asking %v", got, err, seen)
+	}
+
+	// Damaged everywhere: an error, never a short answer.
+	st3, _ := fake(func(remotetest.Call) remotetest.Result {
+		return remotetest.Result{Stdout: "PVECTL-OK " + hex(sum([]byte(list))) + "\n.a.tmp.1\n"}
+	})
+	if got, err := st3.StaleTemps(ctx, time.Minute); err == nil || got != nil || !errors.Is(err, ErrAmbiguous) {
+		t.Errorf("StaleTemps of only damaged replies = %v, %v", got, err)
+	}
+	st4, _ := fake(func(remotetest.Call) remotetest.Result {
+		return remotetest.Result{Stdout: "PVECTL-OK " + hex(sum([]byte(whole))) + "\n12 17"}
+	})
+	if fi, err := st4.Stat(ctx, "x"); err == nil || fi.Exists || !errors.Is(err, ErrAmbiguous) {
+		t.Errorf("Stat of only damaged replies = %+v, %v", fi, err)
+	}
+	// Nothing left over is a whole, empty list.
+	st5, _ := fake(func(remotetest.Call) remotetest.Result { return remotetest.Result{Stdout: okBody("")} })
+	if got, err := st5.StaleTemps(ctx, time.Minute); err != nil || len(got) != 0 {
+		t.Errorf("empty list: %v, %v", got, err)
 	}
 }
 

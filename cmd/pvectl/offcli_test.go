@@ -141,9 +141,9 @@ func (o *offCLI) intercept(c remotetest.Call) (remotetest.Result, bool) {
 		o.mu.Unlock()
 		return remotetest.Result{Stdout: "PVECTL-OK\n"}, true
 	case strings.Contains(s, "pvectl --version"):
-		return remotetest.Result{Stdout: "PVECTL-OK\n" + o.peerVersion + "\n"}, true
+		return remotetest.Result{Stdout: "PVECTL-OK\n" + o.peerVersion + "\n-----PVECTL-END-----\n"}, true
 	case strings.Contains(s, "pve-root-ca.pem"):
-		return remotetest.Result{Stdout: "PVECTL-OK\nCA\n" + "-----PVECTL-SEP-----\n" + offKnownHosts}, true
+		return remotetest.Result{Stdout: "PVECTL-OK\nCA\n" + "-----PVECTL-SEP-----\n" + offKnownHosts + "\n-----PVECTL-END-----\n"}, true
 	}
 	return remotetest.Result{}, false
 }

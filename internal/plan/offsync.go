@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -18,7 +19,14 @@ import (
 // CA announces itself the first time the API is called, and a changed host key
 // stops ssh on its own; what they add is the reason, up front.
 
-const syncSeparator = "-----PVECTL-SEP-----"
+const (
+	syncSeparator = "-----PVECTL-SEP-----"
+	// syncEnd closes every reply of these scripts. It is the last thing a
+	// script prints, after everything it reads has been read: a connection that
+	// drops partway leaves a reply without it, and a reply without it is not
+	// believed.
+	syncEnd = "-----PVECTL-END-----"
+)
 
 // syncRead is what one ssh to one node brings back: the CA and every node's
 // known_hosts line, which pmxcfs shares, so any node's copy will do.
@@ -29,18 +37,62 @@ type syncRead struct {
 	err       error
 }
 
+// syncScript reads everything first and only then prints, marker first and the
+// end marker last, so that a reply that reaches its end is a whole one.
+const syncScript = "ca=$(cat /etc/pve/pve-root-ca.pem) && " +
+	"kh=$(for f in /etc/pve/nodes/*/ssh_known_hosts; do [ -f \"$f\" ] && cat \"$f\"; done; true) && " +
+	"{ echo PVECTL-OK; printf '%s\\n' \"$ca\"; echo " + syncSeparator + "; printf '%s\\n' \"$kh\"; echo " + syncEnd + "; }"
+
+// whole returns the body of a reply that ends with syncEnd, without it.
+func whole(res remote.Result) (string, bool) {
+	if res.Class != remote.Decided || res.Marker != "PVECTL-OK" {
+		return "", false
+	}
+	return strings.CutSuffix(string(res.Body), syncEnd+"\n")
+}
+
+// parseSync splits the body of a syncScript reply.
+func parseSync(body string) (ca, hosts string, ok bool) {
+	return strings.Cut(body, syncSeparator+"\n")
+}
+
+// runWhole runs script on the nodes in turn until one returns a whole reply.
+// An answer that was cut short is treated like a node that did not answer.
+func (e *Env) runWhole(ctx context.Context, script string) (body, where string, err error) {
+	var fails []string
+	for _, h := range e.Pool.Candidates() {
+		res := e.Pool.RunOn(ctx, h, script, nil)
+		if res.Class == remote.Fatal {
+			return "", h.Name, res.Err
+		}
+		if b, ok := whole(res); ok {
+			e.Pool.Remember(h.Name)
+			return b, h.Name, nil
+		}
+		why := res.Err
+		if why == nil {
+			why = errors.New("the reply was cut short")
+		}
+		fails = append(fails, fmt.Sprintf("%s: %v", h.Name, why))
+	}
+	if len(fails) == 0 {
+		return "", "", errors.New("no usable cluster node to run on (all are excluded or offline)")
+	}
+	return "", "", fmt.Errorf("no node gave a whole answer (%s)", strings.Join(fails, "; "))
+}
+
 func (e *Env) syncData(ctx context.Context) *syncRead {
 	if e.cachedSync != nil {
 		return e.cachedSync
 	}
-	script := "echo PVECTL-OK; cat /etc/pve/pve-root-ca.pem; echo " + syncSeparator +
-		"; for f in /etc/pve/nodes/*/ssh_known_hosts; do cat \"$f\"; done"
-	res := e.Pool.Run(ctx, script, nil)
-	sr := &syncRead{where: res.Where}
-	if res.Class != remote.Decided {
-		sr.err = res.Err
+	sr := &syncRead{}
+	body, where, err := e.runWhole(ctx, syncScript)
+	sr.where = where
+	if err != nil {
+		sr.err = err
+	} else if ca, hosts, ok := parseSync(body); !ok {
+		sr.err = fmt.Errorf("the reply of %s has no host keys section", where)
 	} else {
-		ca, hosts, _ := strings.Cut(string(res.Body), syncSeparator+"\n")
 		sr.ca, sr.knownHost = []byte(ca), hosts
 	}
 	e.cachedSync = sr
@@ -102,10 +154,11 @@ func checkHostKeysSync(ctx context.Context, e *Env, r *Report) {
 		return
 	}
 	remote, local := hostKeys(sr.knownHost), hostKeys(string(b))
-	var drift []string
+	var drift, unknown []string
 	for _, n := range e.Cfg.NodeNames() {
 		want := remote[n]
 		if len(want) == 0 {
+			unknown = append(unknown, n)
 			continue
 		}
 		for k := range want {
@@ -116,6 +169,12 @@ func checkHostKeysSync(ctx context.Context, e *Env, r *Report) {
 		}
 	}
 	sort.Strings(drift)
+	// Nothing at all to compare against is not the same as agreement.
+	if len(unknown) == len(e.Cfg.NodeNames()) {
+		r.add(hostkeysSyncCheck, Warn, "%s holds no host key for any node, so there is nothing to compare %s with (read from %s)",
+			"the cluster", off.SSH.KnownHosts, sr.where)
+		return
+	}
 	if len(drift) > 0 {
 		r.add(hostkeysSyncCheck, Warn, "the cluster holds a host key for %s that %s does not have (a node was reinstalled or its key changed); ssh to it will fail until it is updated -- ansible-playbook playbooks/bastion.yml --tags pvectl",
 			strings.Join(drift, ", "), off.SSH.KnownHosts)
@@ -123,6 +182,10 @@ func checkHostKeysSync(ctx context.Context, e *Env, r *Report) {
 	}
 	r.add(hostkeysSyncCheck, Pass, "%s has the cluster's host key for every node (read from %s)", off.SSH.KnownHosts, sr.where)
 }
+
+// versionScript asks a node for its pvectl's version; the version is read
+// before anything is printed, and the reply ends with syncEnd.
+const versionScript = "v=$(pvectl --version 2>&1 || echo '(pvectl not found)'); echo PVECTL-OK; printf '%s\\n' \"$v\"; echo " + syncEnd
 
 // checkPeerVersion compares the pvectl on each node with this one. A node left
 // on an older build still honours the lock and state formats, but not the
@@ -137,12 +200,17 @@ func checkPeerVersion(ctx context.Context, e *Env, r *Report) {
 		if e.Pool.Offline(h.Name) {
 			continue
 		}
-		res := e.Pool.RunOn(ctx, h, "echo PVECTL-OK; pvectl --version 2>&1 || echo '(pvectl not found)'", nil)
-		if res.Class != remote.Decided {
-			unknown = append(unknown, fmt.Sprintf("%s (%v)", h.Name, res.Err))
+		res := e.Pool.RunOn(ctx, h, versionScript, nil)
+		body, ok := whole(res)
+		if !ok {
+			why := res.Err
+			if why == nil {
+				why = errors.New("the reply was cut short")
+			}
+			unknown = append(unknown, fmt.Sprintf("%s (%v)", h.Name, why))
 			continue
 		}
-		got := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(res.Body)), "pvectl version "))
+		got := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "pvectl version "))
 		if got != mine {
 			differ = append(differ, fmt.Sprintf("%s runs %s", h.Name, firstLine(got)))
 		}

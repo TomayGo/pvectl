@@ -5,11 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/TomayGo/pvectl/internal/config"
 	"github.com/TomayGo/pvectl/internal/hostctx"
 	plog "github.com/TomayGo/pvectl/internal/log"
+	"github.com/TomayGo/pvectl/internal/pve"
 	"github.com/TomayGo/pvectl/internal/pve/pvetest"
 	"github.com/TomayGo/pvectl/internal/remote"
 	"github.com/TomayGo/pvectl/internal/remote/remotetest"
@@ -315,12 +317,12 @@ func syncSSH(ca, known string, versions map[string]string) func(remotetest.Call)
 	return func(c remotetest.Call) remotetest.Result {
 		s := c.Script()
 		if strings.Contains(s, "pve-root-ca.pem") {
-			return remotetest.Result{Stdout: "PVECTL-OK\n" + ca + "\n" + syncSeparator + "\n" + known}
+			return remotetest.Result{Stdout: "PVECTL-OK\n" + ca + "\n" + syncSeparator + "\n" + known + "\n" + syncEnd + "\n"}
 		}
 		if strings.Contains(s, "pvectl --version") {
 			for ip, v := range versions {
 				if strings.Contains(strings.Join(c.Args, " "), "@"+ip) {
-					return remotetest.Result{Stdout: "PVECTL-OK\n" + v + "\n"}
+					return remotetest.Result{Stdout: "PVECTL-OK\n" + v + "\n" + syncEnd + "\n"}
 				}
 			}
 		}
@@ -421,6 +423,84 @@ func TestCASyncAndHostKeysSync(t *testing.T) {
 			if c.Status != Warn || !strings.Contains(c.Detail, "cannot read") {
 				t.Errorf("%+v", c)
 			}
+		}
+	})
+}
+
+// A reply cut off partway by a dropped connection is not an answer. With no
+// end marker the CA may be half a file and the host keys may be missing the
+// very node that changed: neither may stand in for "in sync".
+func TestSyncChecksDoNotTrustAReplyThatWasCutShort(t *testing.T) {
+	ctx := context.Background()
+	cutAfterCA := "PVECTL-OK\nCA-PEM\n" + syncSeparator + "\n"
+	cutInKeys := "PVECTL-OK\nCA-PEM\n" + syncSeparator + "\npve-1 ssh-rsa AAAAkey1\n"
+	whole := "PVECTL-OK\nCA-PEM\n" + syncSeparator + "\n" + knownHostsOK + "\n" + syncEnd + "\n"
+	run := func(t *testing.T, answer func(call int, ip string) remotetest.Result) (*offEnv, *Report) {
+		t.Helper()
+		o := newOffEnv(t, CmdReboot)
+		var mu sync.Mutex
+		n := 0
+		o.ssh.Answer = func(c remotetest.Call) remotetest.Result {
+			mu.Lock()
+			n++
+			k := n
+			mu.Unlock()
+			return answer(k, strings.Join(c.Args, " "))
+		}
+		writeFile(t, o.Host.Off.PVECA, "CA-PEM")
+		writeFile(t, o.Host.Off.SSH.KnownHosts, knownHostsOK)
+		r := &Report{}
+		checkCASync(ctx, o.Env, r)
+		checkHostKeysSync(ctx, o.Env, r)
+		return o, r
+	}
+	for name, cut := range map[string]string{"after the CA": cutAfterCA, "inside the host keys": cutInKeys} {
+		t.Run("another node is asked when the first is cut short "+name, func(t *testing.T) {
+			o, r := run(t, func(call int, _ string) remotetest.Result {
+				if call == 1 {
+					return remotetest.Result{Stdout: cut, Err: remotetest.Exit(255)}
+				}
+				return remotetest.Result{Stdout: whole}
+			})
+			if n := len(o.ssh.Calls()); n != 2 {
+				t.Errorf("%d ssh runs, want 2 (the second node answers whole)", n)
+			}
+			for _, name := range []string{caSyncCheck, hostkeysSyncCheck} {
+				if st, d := statusOf(r, name); st != Pass {
+					t.Errorf("%s: %s %s", name, st, d)
+				}
+			}
+		})
+		t.Run("a warning, never a pass, when every node is cut short "+name, func(t *testing.T) {
+			_, r := run(t, func(int, string) remotetest.Result {
+				// ssh exiting cleanly does not make the output whole
+				return remotetest.Result{Stdout: cut}
+			})
+			for _, name := range []string{caSyncCheck, hostkeysSyncCheck} {
+				if st, d := statusOf(r, name); st != Warn || !strings.Contains(d, "cannot read") {
+					t.Errorf("%s: %s %s", name, st, d)
+				}
+			}
+		})
+	}
+	t.Run("a whole reply with no host key for any node is not agreement", func(t *testing.T) {
+		_, r := run(t, func(int, string) remotetest.Result {
+			return remotetest.Result{Stdout: "PVECTL-OK\nCA-PEM\n" + syncSeparator + "\n\n" + syncEnd + "\n"}
+		})
+		if st, d := statusOf(r, hostkeysSyncCheck); st != Warn || !strings.Contains(d, "no host key") {
+			t.Errorf("%s %s", st, d)
+		}
+	})
+	t.Run("the version of a node is only believed when its reply ends", func(t *testing.T) {
+		o := newOffEnv(t, CmdReboot)
+		o.ssh.Answer = func(c remotetest.Call) remotetest.Result {
+			// a version cut after "0.3." would read as another build
+			return remotetest.Result{Stdout: "PVECTL-OK\npvectl version 0.3."}
+		}
+		r := &Report{}
+		checkPeerVersion(ctx, o.Env, r)
+		if st, d := statusOf(r, peerVersionCheck); st != Warn || !strings.Contains(d, "could not read") || strings.Contains(d, "runs") {
+			t.Errorf("%s %s", st, d)
 		}
 	})
 }
@@ -572,7 +652,11 @@ func TestNewEnvOffCluster(t *testing.T) {
 func TestNewEnvInClusterDefaults(t *testing.T) {
 	cfg, _ := envFixture(t)
 	// On a workstation there is no /etc/pve to take the CA from: the cluster
-	// path is used, with the message pvectl has always given.
+	// path is used, with the message pvectl has always given. On a cluster node
+	// there is one, and the test has nothing to say about it.
+	if _, err := os.Stat(pve.RootCAPath); err == nil {
+		t.Skipf("%s exists on this machine", pve.RootCAPath)
+	}
 	_, err := NewEnv(cfg, "pve-1", plog.Discard(), DefaultOptions(), EnvDeps{
 		Runtime: &hostctx.Runtime{Mode: hostctx.InCluster, Label: "pve-2", Node: "pve-2"}})
 	if err == nil || !strings.Contains(err.Error(), "read cluster CA /etc/pve/pve-root-ca.pem") || strings.Contains(err.Error(), "playbooks") {

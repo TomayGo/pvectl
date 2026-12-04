@@ -324,17 +324,20 @@ const (
 		`if (sha256_hex($d) ne $want) { print "PVECTL-MISMATCH\n"; exit 0 } ` +
 		`unless (unlink($p)) { unless ($!{ENOENT}) { print STDERR "remove $p: $!\n"; exit 2 } } print "PVECTL-OK\n";`
 
-	// Stat: args path. NOENT, or OK then "<size> <mtime>".
+	// Stat: args path. NOENT, or "OK <sha256 of the report>" followed by the
+	// report "<size> <mtime>". Like Read's, the digest is how a report cut short
+	// by a dropped connection is told from a whole one.
 	perlStat = `my ($p)=@ARGV; my @s=stat($p); ` +
 		`if (!@s) { if ($!{ENOENT}) { print "PVECTL-NOENT\n"; exit 0 } print STDERR "stat $p: $!\n"; exit 2 } ` +
-		`print "PVECTL-OK\n$s[7] $s[9]\n";`
+		`my $d="$s[7] $s[9]\n"; print "PVECTL-OK ".sha256_hex($d)."\n".$d;`
 
-	// StaleTemps: args dir minimum-age-seconds. OK then one name per line.
-	perlTemps = `my ($d,$age)=@ARGV; ` +
-		`unless (opendir(D,$d)) { if ($!{ENOENT}) { print "PVECTL-OK\n"; exit 0 } print STDERR "opendir $d: $!\n"; exit 2 } ` +
-		`my $now=time; print "PVECTL-OK\n"; ` +
-		`for my $f (sort readdir D) { next unless $f =~ /^\..+\.tmp(\..+)?$/; my @s=stat("$d/$f"); next unless @s; ` +
-		`next unless $now-$s[9] >= $age; print "$f\n" }`
+	// StaleTemps: args dir minimum-age-seconds. "OK <sha256 of the names>"
+	// followed by one name per line; a directory that is not there lists none.
+	perlTemps = `my ($d,$age)=@ARGV; my $o=""; ` +
+		`if (opendir(D,$d)) { my $now=time; for my $f (sort readdir D) { next unless $f =~ /^\..+\.tmp(\..+)?$/; my @s=stat("$d/$f"); next unless @s; ` +
+		`next unless $now-$s[9] >= $age; $o.="$f\n" } } ` +
+		`elsif (!$!{ENOENT}) { print STDERR "opendir $d: $!\n"; exit 2 } ` +
+		`print "PVECTL-OK ".sha256_hex($o)."\n".$o;`
 )
 
 func (s *SSHStore) script(code string, args ...string) string {
@@ -394,6 +397,22 @@ func (s *SSHStore) tryVerified(ctx context.Context, what, script string, stdin [
 	return remote.Result{}, err
 }
 
+// verifyDigest checks a reply of the form "PVECTL-OK <sha256 of the body>"
+// followed by the body (or PVECTL-NOENT, which has none). The body must hash to
+// what the marker says it does: a connection that dropped after the marker line
+// would otherwise hand back a part of the answer as if it were the whole.
+func verifyDigest(what string) func(remote.Result) error {
+	return func(r remote.Result) error {
+		if r.Marker == "PVECTL-NOENT" {
+			return nil
+		}
+		if want, ok := strings.CutPrefix(r.Marker, "PVECTL-OK "); ok && hex(sum(r.Body)) == want {
+			return nil
+		}
+		return fmt.Errorf("%s arrived damaged or cut short", what)
+	}
+}
+
 const badInputRetries = 3
 
 func (s *SSHStore) CreateExclusive(ctx context.Context, name string, data []byte) error {
@@ -423,18 +442,7 @@ func (s *SSHStore) Read(ctx context.Context, name string) ([]byte, error) {
 	if err := checkName(name); err != nil {
 		return nil, err
 	}
-	r, err := s.tryVerified(ctx, "read "+name, readScript(perlRead, s.file(name)), nil, true, func(r remote.Result) error {
-		if r.Marker == "PVECTL-NOENT" {
-			return nil
-		}
-		// The body must hash to what the marker says it does: a connection
-		// that dropped after the marker line would otherwise hand back half a
-		// file as if it were the whole.
-		if want, ok := strings.CutPrefix(r.Marker, "PVECTL-OK "); ok && hex(sum(r.Body)) == want {
-			return nil
-		}
-		return fmt.Errorf("the contents of %s arrived damaged or cut short", name)
-	})
+	r, err := s.tryVerified(ctx, "read "+name, readScript(perlRead, s.file(name)), nil, true, verifyDigest("the contents of "+name))
 	if err != nil {
 		return nil, err
 	}
@@ -513,14 +521,14 @@ func (s *SSHStore) Stat(ctx context.Context, name string) (FileInfo, error) {
 	if err := checkName(name); err != nil {
 		return FileInfo{}, err
 	}
-	r, err := s.try(ctx, "stat "+name, readScript(perlStat, s.file(name)), nil, true)
+	r, err := s.tryVerified(ctx, "stat "+name, readScript(perlStat, s.file(name)), nil, true, verifyDigest("the stat of "+name))
 	if err != nil {
 		return FileInfo{}, err
 	}
-	switch r.Marker {
-	case "PVECTL-NOENT":
+	switch {
+	case r.Marker == "PVECTL-NOENT":
 		return FileInfo{}, nil
-	case "PVECTL-OK":
+	case strings.HasPrefix(r.Marker, "PVECTL-OK "):
 		f := strings.Fields(string(r.Body))
 		if len(f) != 2 {
 			return FileInfo{}, fmt.Errorf("stat %s: unexpected reply %q", name, r.Body)
@@ -536,11 +544,12 @@ func (s *SSHStore) Stat(ctx context.Context, name string) (FileInfo, error) {
 }
 
 func (s *SSHStore) StaleTemps(ctx context.Context, olderThan time.Duration) ([]string, error) {
-	r, err := s.try(ctx, "list leftovers", readScript(perlTemps, s.dir(), strconv.Itoa(int(olderThan/time.Second))), nil, true)
+	r, err := s.tryVerified(ctx, "list leftovers", readScript(perlTemps, s.dir(), strconv.Itoa(int(olderThan/time.Second))), nil, true,
+		verifyDigest("the list of leftovers"))
 	if err != nil {
 		return nil, err
 	}
-	if r.Marker != "PVECTL-OK" {
+	if !strings.HasPrefix(r.Marker, "PVECTL-OK ") {
 		return nil, fmt.Errorf("list leftovers: unexpected reply %q", r.Marker)
 	}
 	var out []string
