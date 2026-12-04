@@ -509,6 +509,12 @@ func TestHeartbeatVouching(t *testing.T) {
 	if !r.VouchesForRolling("bastion", now, 0) || r.VouchesForRolling("pve-1", now, 0) {
 		t.Error("rolling heartbeat is for its holder")
 	}
+	if !r.VouchesForRolling("", now, 0) {
+		t.Error("an empty holder means any holder's rolling run")
+	}
+	if (&Heartbeat{Rolling: false, Holder: "bastion", Updated: now}).VouchesForRolling("", now, 0) {
+		t.Error("a heartbeat that is not between rolling nodes vouches for no rolling run")
+	}
 	if (&Heartbeat{Rolling: false, Holder: "bastion", Updated: now}).VouchesForRolling("bastion", now, 0) {
 		t.Error("only a rolling heartbeat vouches for a rolling run")
 	}

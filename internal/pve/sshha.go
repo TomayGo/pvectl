@@ -61,9 +61,18 @@ func (x *SSHHA) RunHAManager(ctx context.Context, args []string, exclude ...stri
 
 	cands := x.Pool.Candidates(exclude...)
 	if isMaint && verb == "disable" {
-		// The node that is being brought back is a poor first choice but a
-		// fair last one: if it is up again it can queue the request itself.
-		if h, ok := x.Pool.Lookup(node); ok && !x.Pool.Offline(node) && !hasHost(cands, node) {
+		// The node that is being brought back is a poor first choice -- it has
+		// only just returned -- but a fair last one: if it is up, it can queue
+		// the request itself. So it goes last, whether or not the pool would
+		// have left it out, unless the cluster says it is down.
+		var rest []remote.Host
+		for _, h := range cands {
+			if h.Name != node {
+				rest = append(rest, h)
+			}
+		}
+		cands = rest
+		if h, ok := x.Pool.Lookup(node); ok && !x.Pool.Offline(node) && !excludes(exclude, node) {
 			cands = append(cands, h)
 		}
 	}
@@ -103,9 +112,9 @@ func (x *SSHHA) RunHAManager(ctx context.Context, args []string, exclude ...stri
 	return nil, "", err
 }
 
-func hasHost(hs []remote.Host, name string) bool {
-	for _, h := range hs {
-		if h.Name == name {
+func excludes(list []string, name string) bool {
+	for _, n := range list {
+		if n == name {
 			return true
 		}
 	}

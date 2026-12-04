@@ -304,7 +304,7 @@ taken over without --force.`),
 				return err
 			}
 			defer lg.Close()
-			defer g.startBeat(ctx, e, st.Command)()
+			defer g.stopBeatIfStartedHere()()
 			lg.Plain("resuming %s %s from step %s", st.Command, st.Target, st.FirstIncomplete())
 			if err := g.acquireLock(ctx, e, st.Command); err != nil {
 				return err

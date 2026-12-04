@@ -502,3 +502,35 @@ func TestSSHStoreStatParsing(t *testing.T) {
 		t.Error("garbage must be an error")
 	}
 }
+
+// doctor clears the leftovers StaleTemps names, through Remove; nothing else
+// that starts with a dot, and nothing with a path in it, may be removed that way.
+func TestRemoveTakesTempFileNamesAndNothingOddly(t *testing.T) {
+	st, _, dir := shellStore(t)
+	ls := LocalStore{Dir: t.TempDir()}
+	for _, s := range []Store{st, ls} {
+		var d string
+		if s == Store(st) {
+			d = dir
+		} else {
+			d = ls.Dir
+		}
+		_ = os.MkdirAll(d, 0o750)
+		for _, n := range []string{".state.json.tmp.abc", ".rolling.json.tmp"} {
+			if err := os.WriteFile(filepath.Join(d, n), []byte("x"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Remove(ctx, n); err != nil {
+				t.Errorf("%T Remove(%q): %v", s, n, err)
+			}
+			if _, err := os.Stat(filepath.Join(d, n)); !os.IsNotExist(err) {
+				t.Errorf("%T: %s still there", s, n)
+			}
+		}
+		for _, n := range []string{".bashrc", "../x", ".x.tmp/../../y", ".a.tmp.b/c", ".tmp", "a b"} {
+			if err := s.Remove(ctx, n); err == nil {
+				t.Errorf("%T Remove(%q) was accepted", s, n)
+			}
+		}
+	}
+}

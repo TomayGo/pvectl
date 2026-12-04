@@ -152,7 +152,7 @@ func (s LocalStore) WriteAtomic(ctx context.Context, name string, data []byte) e
 }
 
 func (s LocalStore) Remove(ctx context.Context, name string) error {
-	if err := checkName(name); err != nil {
+	if err := checkRemovable(name); err != nil {
 		return err
 	}
 	err := os.Remove(filepath.Join(s.dir(), name))
@@ -195,7 +195,16 @@ func (s LocalStore) Stat(ctx context.Context, name string) (FileInfo, error) {
 
 // tempName matches the temporary files WriteAtomic leaves behind if it dies:
 // ".<name>.tmp" (a node) and ".<name>.tmp.<nonce>" (over ssh).
-var tempName = regexp.MustCompile(`^\..+\.tmp(\..+)?$`)
+var tempName = regexp.MustCompile(`^\.[A-Za-z0-9._-]+\.tmp(\.[A-Za-z0-9._-]+)?$`)
+
+// checkRemovable accepts what Remove may delete: a state file, or one of the
+// leftover temporary files doctor clears.
+func checkRemovable(name string) error {
+	if tempName.MatchString(name) {
+		return nil
+	}
+	return checkName(name)
+}
 
 func (s LocalStore) StaleTemps(ctx context.Context, olderThan time.Duration) ([]string, error) {
 	ents, err := os.ReadDir(s.dir())
@@ -447,7 +456,7 @@ func (s *SSHStore) WriteAtomic(ctx context.Context, name string, data []byte) er
 }
 
 func (s *SSHStore) Remove(ctx context.Context, name string) error {
-	if err := checkName(name); err != nil {
+	if err := checkRemovable(name); err != nil {
 		return err
 	}
 	r, err := s.try(ctx, "remove "+name, readScript(perlRemove, s.file(name)), nil, true)

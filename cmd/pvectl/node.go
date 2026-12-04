@@ -175,9 +175,11 @@ func (g *globals) runNodeOp(ctx context.Context, target, command string, fromRol
 		return err
 	}
 	defer lg.Close()
-	// Stopped first, whatever way this returns: a heartbeat left behind makes
-	// the `resume` that follows a failed run wait for it to age out.
-	defer g.startBeat(ctx, e, command)()
+	// The heartbeat starts once the lock is ours (acquireLock): writing it
+	// sooner would replace the very heartbeat that tells us whether somebody
+	// else is running. It is stopped whichever way this returns, or a `resume`
+	// after a failed run would wait for it to age out.
+	defer g.stopBeatIfStartedHere()()
 	if command == plan.CmdUpgrade {
 		// A no-op inside a rolling upgrade, which resolved it already.
 		if err := g.resolveTalosAlias(ctx, e.Cfg, lg); err != nil {
@@ -359,6 +361,9 @@ func (g *globals) acquireLock(ctx context.Context, e *plan.Env, command string) 
 	}
 	e.Adopted = adopted
 	e.Lock = lk
+	if g.beat == nil {
+		g.startBeat(ctx, e, command)
+	}
 	return g.holdLock(ctx, e, command, adopted)
 }
 

@@ -237,11 +237,9 @@ func (g *globals) lockOptions(e *plan.Env) state.LockOptions {
 	return state.LockOptions{Kind: kind, Host: hostName(), RunToken: g.runToken, Force: g.force}
 }
 
-// startBeat starts this process's heartbeat unless one is already running
-// (a rolling run starts it once, and the nodes it handles reuse it). The
-// returned function stops it and takes the file away; call it on every way
-// out, failures included, or a `resume` straight after a failed run would be
-// refused for minutes by its own predecessor's heartbeat.
+// startBeat starts this process's heartbeat, unless one is already running (a
+// rolling run starts it once, and the nodes it handles reuse it). The returned
+// function stops it and takes the file away.
 func (g *globals) startBeat(ctx context.Context, e *plan.Env, command string) func() {
 	if g.beat != nil || e.Opts.DryRun {
 		return func() {}
@@ -265,6 +263,18 @@ func (g *globals) startBeat(ctx context.Context, e *plan.Env, command string) fu
 			g.beat = nil
 		}
 	}
+}
+
+// stopBeatIfStartedHere is for the top of a command: if no heartbeat is running
+// yet, whatever starts one under it is this command's to stop, on every way out
+// -- a failed run included, or the `resume` straight after it would be refused
+// for minutes by its own predecessor's heartbeat. Use as
+// `defer g.stopBeatIfStartedHere()()`.
+func (g *globals) stopBeatIfStartedHere() func() {
+	if g.beat != nil {
+		return func() {}
+	}
+	return g.stopBeat
 }
 
 // adoptVerifyDelay is how long after adopting a lock the heartbeat is read

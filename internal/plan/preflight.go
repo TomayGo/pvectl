@@ -832,6 +832,10 @@ func CheckSessions(e *Env, nodes []string) *Report {
 	if !e.OffCluster() {
 		return r
 	}
+	if e.skipped(sshPathCheck) {
+		r.add(sshPathCheck, Skipped, "skipped by --skip-check")
+		return r
+	}
 	for _, n := range nodes {
 		node, err := e.Cfg.Node(n)
 		if err != nil {

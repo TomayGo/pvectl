@@ -227,6 +227,14 @@ func TestCheckSessionsJudgesEveryRemainingNode(t *testing.T) {
 	if r := CheckSessions(o.Env, []string{"pve-3", "pve-2", "pve-1"}); r.Failed() {
 		t.Errorf("tmux: %+v", r.Results)
 	}
+	// --skip-check ssh-path skips it, said plainly.
+	o.Opts.SkipChecks = []string{"ssh-path"}
+	delete(o.env, "TMUX")
+	if r := CheckSessions(o.Env, []string{"pve-1"}); r.Failed() || len(r.Results) != 1 || r.Results[0].Status != Skipped {
+		t.Errorf("skipped: %+v", r.Results)
+	}
+	o.Opts.SkipChecks = nil
+	o.env["TMUX"] = "x"
 	// An unknown node is a failure rather than a silent pass.
 	if r := CheckSessions(o.Env, []string{"pve-9"}); !r.Failed() {
 		t.Error("unknown node")

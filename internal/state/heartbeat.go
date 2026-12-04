@@ -69,10 +69,11 @@ func (h *Heartbeat) VouchesForLock(lockSum string, now time.Time, age time.Durat
 	return h != nil && h.LockSum != "" && h.LockSum == lockSum && h.Age(now) <= maxAge(age)
 }
 
-// VouchesForRolling is true when the heartbeat is recent, written between
-// nodes of a rolling run, by holder.
+// VouchesForRolling is true when the heartbeat is recent and was written
+// between the nodes of a rolling run, by holder -- or by anyone, if holder is
+// empty.
 func (h *Heartbeat) VouchesForRolling(holder string, now time.Time, age time.Duration) bool {
-	return h != nil && h.Rolling && h.Holder == holder && h.Age(now) <= maxAge(age)
+	return h != nil && h.Rolling && (holder == "" || h.Holder == holder) && h.Age(now) <= maxAge(age)
 }
 
 // ReadHeartbeat returns the heartbeat, or (nil, nil) if there is none. A file

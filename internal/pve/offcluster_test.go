@@ -299,6 +299,33 @@ func TestSSHHADisableMayFallBackToTheTargetLast(t *testing.T) {
 	}
 }
 
+// Not excluded by the pool either, the returning node still goes last.
+func TestSSHHADisableAsksTheReturningNodeLast(t *testing.T) {
+	w := newHAWorld(func(remotetest.Call, string) remotetest.Result {
+		return remotetest.Result{Stderr: "x", Err: remotetest.Exit(2)}
+	})
+	_, _, _ = w.ha.RunHAManager(context.Background(), pve.NodeMaintenanceArgs("pve-1", false))
+	if got := w.hostsTried(); !reflect.DeepEqual(got, []string{"192.0.2.80", "192.0.2.81", "192.0.2.79"}) {
+		t.Errorf("order %v: pve-1 is coming back, so it is the last to ask", got)
+	}
+	// And for enable the target is never asked, offline or not.
+	w2 := newHAWorld(func(remotetest.Call, string) remotetest.Result {
+		return remotetest.Result{Stderr: "x", Err: remotetest.Exit(2)}
+	})
+	_, _, _ = w2.ha.RunHAManager(context.Background(), pve.NodeMaintenanceArgs("pve-1", true), "pve-1")
+	if got := w2.hostsTried(); !reflect.DeepEqual(got, []string{"192.0.2.80", "192.0.2.81"}) {
+		t.Errorf("enable order %v", got)
+	}
+	// A caller that excludes the node for a disable is obeyed.
+	w3 := newHAWorld(func(remotetest.Call, string) remotetest.Result {
+		return remotetest.Result{Stderr: "x", Err: remotetest.Exit(2)}
+	})
+	_, _, _ = w3.ha.RunHAManager(context.Background(), pve.NodeMaintenanceArgs("pve-1", false), "pve-1")
+	if got := w3.hostsTried(); !reflect.DeepEqual(got, []string{"192.0.2.80", "192.0.2.81"}) {
+		t.Errorf("explicit exclusion %v", got)
+	}
+}
+
 func TestSSHHAAmbiguousIsNotWaitedOn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newHAWorld(func(_ remotetest.Call, host string) remotetest.Result {

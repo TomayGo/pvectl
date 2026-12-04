@@ -188,14 +188,15 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 		}
 		if prog.Holder != "" && prog.Holder != label && handoffFrom == "" {
 			lg.Plain("this rolling run was started by %s; continuing it from %s", prog.Holder, label)
-			// Between two nodes nobody holds the lock, so the only thing
-			// telling another host's live run from a dead one is its
-			// heartbeat.
-			if !g.force {
-				if err := state.CheckRollingNotRunning(ctx, store, prog.Holder, state.LockOptions{RunToken: g.runToken}); err != nil {
-					return err
-				}
-			}
+		}
+	}
+	// Between two nodes nobody holds the lock, so the only thing that tells
+	// another pvectl's live rolling run from a dead one is its heartbeat. (A
+	// hand-off is the one deliberate overlap: the node passing the run on has
+	// stopped its heartbeat, and says --handoff-from.)
+	if handoffFrom == "" && !g.force {
+		if err := state.CheckRollingNotRunning(ctx, store, "", state.LockOptions{RunToken: g.runToken}); err != nil {
+			return err
 		}
 	}
 
@@ -266,7 +267,7 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 		}
 		lg.Plain("")
 		lg.Plain("================ %s ================", node)
-		if err := g.runNodeOp(ctx, node, command, true); err != nil {
+		if err := g.rollingNode(ctx, node, command); err != nil {
 			// Declining the first node's confirmation means this rolling run
 			// never began. Recording it would make the next invocation
 			// "continue" it -- with whatever Talos target this one had --
@@ -298,12 +299,26 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 	return nil
 }
 
+// rollingNode is the work of one node of a rolling run.
+func (g *globals) rollingNode(ctx context.Context, node, command string) error {
+	if g.nodeOp != nil {
+		return g.nodeOp(ctx, node, command, true)
+	}
+	return g.runNodeOp(ctx, node, command, true)
+}
+
 // waitQuiet holds a rolling run between nodes until HA has finished moving
 // things around after the node that was just done.
 func (g *globals) waitQuiet(ctx context.Context, gate *plan.Env, node string) error {
 	gate.Log.Plain("")
 	gate.Log.Plain("waiting for HA to settle after %s", node)
-	if err := plan.WaitHAQuiet(ctx, gate, node, g.opts.TimeoutMigrate); err != nil {
+	settle := g.settle
+	if settle == nil {
+		settle = func(ctx context.Context, gate *plan.Env, node string) error {
+			return plan.WaitHAQuiet(ctx, gate, node, g.opts.TimeoutMigrate)
+		}
+	}
+	if err := settle(ctx, gate, node); err != nil {
 		gate.Log.Plain("the progress so far is recorded; run the same command again to continue")
 		return err
 	}

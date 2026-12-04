@@ -77,6 +77,10 @@ type globals struct {
 	beat     *state.Beater
 	// heartbeatEvery overrides the heartbeat interval (a test).
 	heartbeatEvery time.Duration
+	// nodeOp and settle replace the per-node work of a rolling run and the HA
+	// gate between nodes (tests of the rolling logic itself).
+	nodeOp func(ctx context.Context, node, command string, fromRolling bool) error
+	settle func(ctx context.Context, gate *plan.Env, node string) error
 }
 
 func newGlobals() *globals {
