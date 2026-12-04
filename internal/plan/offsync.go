@@ -169,15 +169,26 @@ func checkHostKeysSync(ctx context.Context, e *Env, r *Report) {
 		}
 	}
 	sort.Strings(drift)
-	// Nothing at all to compare against is not the same as agreement.
+	sort.Strings(unknown)
+	// A node the cluster shows no key for has nothing to compare: that is not
+	// agreement, and not a reason to say the others are fine either.
 	if len(unknown) == len(e.Cfg.NodeNames()) {
 		r.add(hostkeysSyncCheck, Warn, "%s holds no host key for any node, so there is nothing to compare %s with (read from %s)",
 			"the cluster", off.SSH.KnownHosts, sr.where)
 		return
 	}
 	if len(drift) > 0 {
-		r.add(hostkeysSyncCheck, Warn, "the cluster holds a host key for %s that %s does not have (a node was reinstalled or its key changed); ssh to it will fail until it is updated -- ansible-playbook playbooks/bastion.yml --tags pvectl",
+		msg := fmt.Sprintf("the cluster holds a host key for %s that %s does not have (a node was reinstalled or its key changed); ssh to it will fail until it is updated -- ansible-playbook playbooks/bastion.yml --tags pvectl",
 			strings.Join(drift, ", "), off.SSH.KnownHosts)
+		if len(unknown) > 0 {
+			msg += fmt.Sprintf("; the cluster shows no host key for %s, so those were not compared", strings.Join(unknown, ", "))
+		}
+		r.add(hostkeysSyncCheck, Warn, "%s", msg)
+		return
+	}
+	if len(unknown) > 0 {
+		r.add(hostkeysSyncCheck, Warn, "the cluster shows no host key for %s, so %s could not be compared for them (read from %s)",
+			strings.Join(unknown, ", "), off.SSH.KnownHosts, sr.where)
 		return
 	}
 	r.add(hostkeysSyncCheck, Pass, "%s has the cluster's host key for every node (read from %s)", off.SSH.KnownHosts, sr.where)

@@ -394,10 +394,28 @@ func TestCASyncAndHostKeysSync(t *testing.T) {
 	})
 	t.Run("hashed and comma-separated names", func(t *testing.T) {
 		o := newOffEnv(t, CmdReboot)
-		o.ssh.Answer = syncSSH("CA", "pve-1,192.0.2.11 ssh-rsa AAAAkey1\n", nil)
-		r := check(t, o, "CA", "|1|abc=|def= ssh-rsa AAAAkey1\npve-1,192.0.2.11 ssh-rsa AAAAkey1\n")
+		o.ssh.Answer = syncSSH("CA", "pve-1,192.0.2.11 ssh-rsa AAAAkey1\npve-2,192.0.2.12 ssh-rsa AAAAkey2\npve-3 ssh-rsa AAAAkey3\n", nil)
+		r := check(t, o, "CA", "|1|abc=|def= ssh-rsa AAAAkey1\npve-1,192.0.2.11 ssh-rsa AAAAkey1\npve-2 ssh-rsa AAAAkey2\npve-3,192.0.2.13 ssh-rsa AAAAkey3\n")
 		if st, _ := statusOf(r, hostkeysSyncCheck); st != Pass {
 			t.Errorf("%v", r.Results)
+		}
+	})
+	// The cluster read was whole, but it shows no key for one of the nodes:
+	// that node was not compared, and the check must say so rather than pass.
+	t.Run("a node the cluster shows no key for is named, not passed over", func(t *testing.T) {
+		o := newOffEnv(t, CmdReboot)
+		o.ssh.Answer = syncSSH("CA", "pve-1 ssh-rsa AAAAkey1\npve-3 ssh-rsa AAAAkey3\n", nil)
+		r := check(t, o, "CA", knownHostsOK)
+		if st, d := statusOf(r, hostkeysSyncCheck); st != Warn || !strings.Contains(d, "no host key for pve-2") || strings.Contains(d, "pve-1") || strings.Contains(d, "pve-3") {
+			t.Errorf("%s %s", st, d)
+		}
+	})
+	t.Run("drift and a node without a key are both reported", func(t *testing.T) {
+		o := newOffEnv(t, CmdReboot)
+		o.ssh.Answer = syncSSH("CA", "pve-1 ssh-rsa AAAAnewkey1\npve-3 ssh-rsa AAAAkey3\n", nil)
+		r := check(t, o, "CA", knownHostsOK)
+		if st, d := statusOf(r, hostkeysSyncCheck); st != Warn || !strings.Contains(d, "host key for pve-1") || !strings.Contains(d, "no host key for pve-2") {
+			t.Errorf("%s %s", st, d)
 		}
 	})
 	t.Run("no node can be asked: a warning, not a failure", func(t *testing.T) {
