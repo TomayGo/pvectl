@@ -136,6 +136,24 @@ func (p *Pool) Candidates(exclude ...string) []Host {
 	return pick(false)
 }
 
+// Lookup finds a configured host by node name.
+func (p *Pool) Lookup(name string) (Host, bool) {
+	for _, h := range p.Hosts {
+		if h.Name == name {
+			return h, true
+		}
+	}
+	return Host{}, false
+}
+
+// Offline reports whether the cluster last said the node is not online. A node
+// it has said nothing about is not offline.
+func (p *Pool) Offline(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.online != nil && !p.online[name]
+}
+
 // Class says how far a remote operation can be trusted to have happened.
 type Class int
 

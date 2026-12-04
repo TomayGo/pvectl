@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/TomayGo/pvectl/internal/poll"
+	"github.com/TomayGo/pvectl/internal/remote"
 )
 
 // This file is HA node maintenance and the rules that decide where HA puts a
@@ -171,13 +176,56 @@ func NodeMaintenanceArgs(node string, on bool) []string {
 	return []string{"crm-command", "node-maintenance", verb, node}
 }
 
+// HAExecutor carries out an ha-manager command somewhere on the cluster.
+type HAExecutor interface {
+	// RunHAManager runs ha-manager with args on some node and returns what it
+	// printed and the node it ran on ("" for the local one). It never runs on
+	// the nodes named in exclude, when it has a choice. An error wrapping
+	// ErrAmbiguous means the command may or may not have been carried out.
+	RunHAManager(ctx context.Context, args []string, exclude ...string) (out []byte, where string, err error)
+}
+
+// ErrAmbiguous marks a request that may or may not have taken effect.
+var ErrAmbiguous = remote.ErrAmbiguous
+
+// LocalHA runs the ha-manager of the node pvectl is on. pvectl always runs as
+// root on a cluster node there, and the request queue is cluster-wide, so
+// which node runs it does not matter -- including the target itself.
+type LocalHA struct{ Runner remote.Runner }
+
+func (l LocalHA) RunHAManager(ctx context.Context, args []string, _ ...string) ([]byte, string, error) {
+	out, err := l.Runner.Run(ctx, "ha-manager", args...)
+	return out, "", err
+}
+
+// executor is the HAExecutor in use: the local ha-manager unless one was set.
+func (c *Client) executor() HAExecutor {
+	if c.ha != nil {
+		return c.ha
+	}
+	return LocalHA{Runner: c.runner}
+}
+
+// haConfirmFor and haConfirmEvery bound the look at manager_status that settles
+// a request whose outcome was unknown.
+const (
+	haConfirmFor   = 20 * time.Second
+	haConfirmEvery = 5 * time.Second
+)
+
 // SetHANodeMaintenance queues a node maintenance request with the CRM.
 //
 // This is the one Proxmox operation that does not go through the API: PVE 9
 // has no endpoint for it (only the ha-manager CLI queues the command into
-// /etc/pve/ha/crm_commands), so it runs the local ha-manager. pvectl always
-// runs on a cluster node as root, and the queue is cluster-wide, so which node
-// runs it does not matter -- including the target itself.
+// /etc/pve/ha/crm_commands), so it goes through an HAExecutor -- the local
+// ha-manager on a cluster node, ssh to another node from the bastion.
+//
+// Enable and disable are idempotent, so an executor that cannot tell whether a
+// request got through simply asks again elsewhere. When none can tell, the
+// manager status is the last word: a request the CRM shows is as good as one
+// that was acknowledged. If even that shows nothing, the error wraps
+// ErrAmbiguous, and the caller decides what to do about a request that may
+// still be on its way.
 func (c *Client) SetHANodeMaintenance(ctx context.Context, node string, on bool) error {
 	args := NodeMaintenanceArgs(node, on)
 	line := "ha-manager " + strings.Join(args, " ")
@@ -186,15 +234,48 @@ func (c *Client) SetHANodeMaintenance(ctx context.Context, node string, on bool)
 		return nil
 	}
 	c.log.Infof("running %s", line)
-	out, err := c.runner.Run(ctx, "ha-manager", args...)
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("%s: %w: %s", line, err, msg)
-		}
-		return fmt.Errorf("%s: %w", line, err)
+	var exclude []string
+	if on {
+		// The node about to go down may not answer.
+		exclude = []string{node}
 	}
-	return nil
+	out, where, err := c.executor().RunHAManager(ctx, args, exclude...)
+	if err == nil {
+		if where != "" {
+			c.log.Infof("ha-manager ran via ssh %s", where)
+		}
+		return nil
+	}
+	if errors.Is(err, ErrAmbiguous) && ctx.Err() == nil {
+		c.log.Warnf("%s: %v; looking at the CRM to see whether it arrived", line, err)
+		if c.maintenanceVisible(ctx, node, on) {
+			c.log.Infof("the CRM shows the request for %s", node)
+			return nil
+		}
+		return fmt.Errorf("%s: the CRM does not show the request after %s: %w", line, haConfirmFor, err)
+	}
+	msg := strings.TrimSpace(string(out))
+	if msg != "" {
+		return fmt.Errorf("%s: %w: %s", line, err, msg)
+	}
+	return fmt.Errorf("%s: %w", line, err)
+}
+
+// maintenanceVisible polls manager_status for the effect of a request.
+func (c *Client) maintenanceVisible(ctx context.Context, node string, on bool) bool {
+	ok := false
+	_ = poll.Within(haConfirmEvery, haConfirmFor).Until(ctx, func() (bool, error) {
+		ms, err := c.HAManagerStatus(ctx)
+		if err != nil {
+			return false, nil // keep looking
+		}
+		in := ms.MaintenanceRequested(node) || ms.NodeState(node) == "maintenance"
+		if in == on {
+			ok = true
+		}
+		return ok, nil
+	})
+	return ok
 }
 
 // ---------- rules ----------

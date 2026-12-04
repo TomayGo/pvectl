@@ -316,3 +316,20 @@ func TestPoolConcurrentUse(t *testing.T) {
 		<-done
 	}
 }
+
+func TestPoolLookupAndOffline(t *testing.T) {
+	p, _ := poolWith(nil)
+	if h, ok := p.Lookup("pve-2"); !ok || h.IP != "192.0.2.80" {
+		t.Errorf("Lookup %v %v", h, ok)
+	}
+	if _, ok := p.Lookup("pve-9"); ok {
+		t.Error("unknown node found")
+	}
+	if p.Offline("pve-1") {
+		t.Error("nothing reported yet: not offline")
+	}
+	p.MarkOnline([]string{"pve-2"})
+	if !p.Offline("pve-1") || p.Offline("pve-2") {
+		t.Error("offline follows the report")
+	}
+}

@@ -74,6 +74,9 @@ type Fake struct {
 	// Runner, when set, is what the clients built from this fake run
 	// ha-manager through.
 	Runner remote.Runner
+	// Options are applied to every client built from this fake, after the
+	// ones the fake sets itself.
+	Options []pve.Option
 }
 
 func New(t testing.TB) *Fake {
@@ -172,6 +175,7 @@ func (f *Fake) ClientWith(lg *plog.Logger, endpoints ...string) *pve.Client {
 	if f.Runner != nil {
 		opts = append(opts, pve.WithRunner(f.Runner))
 	}
+	opts = append(opts, f.Options...)
 	c, err := pve.New(endpoints, token, lg, opts...)
 	if err != nil {
 		f.t.Fatal(err)
