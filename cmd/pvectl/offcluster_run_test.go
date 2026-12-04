@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -911,10 +912,32 @@ func TestAdoptionStopsWhenSomeoneElseAdoptedAtTheSameMoment(t *testing.T) {
 	defer func() { adoptVerifyDelay = 0 }()
 	store := state.LocalStore{Dir: c.stateDir}
 	go func() {
-		time.Sleep(30 * time.Millisecond)
+		// The other pvectl writes its heartbeat after ours is in place and before
+		// ours is read back (adoptVerifyDelay after the adoption). A delay counted
+		// from the start of the test raced with how long setup took: written
+		// before ours, theirs was simply replaced and nothing was left to
+		// detect. So the delay is counted from the moment our heartbeat shows
+		// up, which is a few milliseconds before the read-back window opens. The
+		// file is only stat-ed, not read: on Windows a read in progress makes the
+		// rename of a write to it fail ("Access is denied"), and the write lost
+		// would be ours.
+		path := filepath.Join(c.stateDir, "heartbeat.json")
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
 		hb := state.Heartbeat{Token: "the-other-one", Holder: "node-c", PID: 9, Command: "maint-exit", Target: "node-a", Updated: time.Now()}
 		b, _ := json.Marshal(hb)
-		_ = store.WriteAtomic(context.Background(), "heartbeat.json", b)
+		for i := 0; i < 50; i++ {
+			if store.WriteAtomic(context.Background(), "heartbeat.json", b) == nil {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 	}()
 	err := c.run("maint", "exit", "node", "node-a", "--yes")
 	if err == nil || !strings.Contains(err.Error(), "took over the same maintenance at the same time") || !strings.Contains(err.Error(), "leaving the lock alone") {
