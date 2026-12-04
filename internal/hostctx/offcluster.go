@@ -163,6 +163,12 @@ func (o *Settings) Validate() []error {
 	if o.VMID <= 0 {
 		add("vmid must be a positive guest id, got %d", o.VMID)
 	}
+	// The state directory is a path on the nodes. A relative one would be the
+	// root user's home on each node separately, where no lock is shared; one
+	// starting with "-" would be read as an option by mkdir.
+	if !strings.HasPrefix(o.StateDir, "/") || strings.ContainsAny(o.StateDir, "\x00\r\n") {
+		add("state_dir %q must be an absolute path on the nodes (the default is %s)", o.StateDir, DefaultStateDir)
+	}
 	if len(o.Nodes) == 0 {
 		add("nodes is empty: list every cluster node with its LAN IP")
 	}
@@ -227,12 +233,21 @@ func (o *Settings) SSHOptions() remote.SSHOptions {
 	}
 }
 
-// CheckFiles verifies what the settings point at: the CA and the known_hosts
-// file must be readable, and known_hosts must hold a line for every node in
+// CheckFiles verifies what the settings point at: the CA, the known_hosts
+// file and the identity file (when one is named) must be readable, and known_hosts must hold a line for every node in
 // names -- otherwise ssh would be started only to fail, one node at a time.
 func (o *Settings) CheckFiles(names []string) error {
 	if _, err := os.ReadFile(o.PVECA); err != nil {
 		return fmt.Errorf("pve_ca: %w (copy it from /etc/pve/pve-root-ca.pem on a node: ansible-playbook playbooks/bastion.yml --tags pvectl)", err)
+	}
+	if o.SSH.IdentityFile != "" {
+		// ssh given a key it cannot read does not say so; every node then
+		// answers 255, which looks like a network that is down.
+		k, err := os.Open(o.SSH.IdentityFile)
+		if err != nil {
+			return fmt.Errorf("ssh.identity_file: %w", err)
+		}
+		k.Close()
 	}
 	f, err := os.Open(o.SSH.KnownHosts)
 	if err != nil {

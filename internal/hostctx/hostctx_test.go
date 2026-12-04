@@ -271,6 +271,10 @@ func TestSettingsValidation(t *testing.T) {
 		{"vmid", func(o *Settings) { o.VMID = 0 }, "vmid"},
 		{"negative vmid", func(o *Settings) { o.VMID = -3 }, "vmid"},
 		{"no nodes", func(o *Settings) { o.Nodes = nil }, "nodes is empty"},
+		{"relative state dir", func(o *Settings) { o.StateDir = "pvectl" }, "state_dir"},
+		{"state dir that looks like an option", func(o *Settings) { o.StateDir = "-p" }, "state_dir"},
+		{"state dir with a line break", func(o *Settings) { o.StateDir = "/etc/pve/a" + string(rune(10)) + "b" }, "state_dir"},
+		{"absolute state dir", func(o *Settings) { o.StateDir = "/mnt/pve/pvectl" }, ""},
 		{"hostname instead of IP", func(o *Settings) { o.Nodes["pve-1"] = "pve-1.tailnet.ts.net" }, "literal IP"},
 		{"bad node name", func(o *Settings) { o.Nodes["-x"] = "192.0.2.1" }, "valid host name"},
 		{"user that looks like an option", func(o *Settings) { o.SSH.User = "-oProxyCommand=x" }, "plain user name"},
@@ -359,6 +363,17 @@ func TestCheckFiles(t *testing.T) {
 	if err := o.CheckFiles([]string{"pve-1", "pve-9", "pve-8"}); err == nil || !strings.Contains(err.Error(), "pve-8, pve-9") {
 		t.Errorf("missing host keys must be named: %v", err)
 	}
+	// A named identity file that cannot be read would only show up as every
+	// node refusing the connection.
+	o.SSH.IdentityFile = filepath.Join(dir, "no-such-key")
+	if err := o.CheckFiles(nil); err == nil || !strings.Contains(err.Error(), "identity_file") {
+		t.Errorf("a missing identity file must be named: %v", err)
+	}
+	o.SSH.IdentityFile = writeFile(t, dir, "key", "x")
+	if err := o.CheckFiles(o.NodeNames()); err != nil {
+		t.Errorf("a readable identity file is fine: %v", err)
+	}
+	o.SSH.IdentityFile = ""
 	o.SSH.KnownHosts = filepath.Join(dir, "absent")
 	if err := o.CheckFiles(nil); err == nil || !strings.Contains(err.Error(), "known_hosts") {
 		t.Errorf("%v", err)
