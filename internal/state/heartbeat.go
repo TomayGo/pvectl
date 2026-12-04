@@ -150,13 +150,24 @@ type BeatConfig struct {
 }
 
 // Beater writes the heartbeat from its own goroutine until stopped.
+//
+// Two things write it: the ticker's goroutine and the caller's own (HoldLock
+// and SetRolling write at once). beatMu runs one write at a time, and seq
+// counts the changes of what is being vouched for, so a write that began
+// before a change and finished after it cannot act on what it saw.
 type Beater struct {
 	cfg    BeatConfig
 	token  string
+	bctx   context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 
+	// beatMu serialises beat (and Stop's removal); mu guards the fields below
+	// and is never held across I/O.
+	beatMu sync.Mutex
+
 	mu       sync.Mutex
+	seq      uint64
 	lock     *LockSnapshot
 	rolling  bool
 	command  string
@@ -181,7 +192,7 @@ func StartBeat(ctx context.Context, cfg BeatConfig) *Beater {
 		cfg.Token = NewToken()
 	}
 	bctx, cancel := context.WithCancel(ctx)
-	b := &Beater{cfg: cfg, token: cfg.Token, cancel: cancel, done: make(chan struct{}),
+	b := &Beater{cfg: cfg, token: cfg.Token, bctx: bctx, cancel: cancel, done: make(chan struct{}),
 		command: cfg.Command, target: cfg.Target}
 	b.beat(bctx)
 	go func() {
@@ -207,14 +218,16 @@ func (b *Beater) Token() string { return b.token }
 // the next heartbeat (immediately).
 func (b *Beater) HoldLock(l *Lock, command, target string) {
 	b.mu.Lock()
+	b.seq++
 	b.lock, b.rolling, b.command, b.target, b.lost = l.Snapshot(), false, command, target, false
 	b.mu.Unlock()
-	b.beat(context.Background())
+	b.beat(b.bctx)
 }
 
 // DropLock says the run no longer holds a lock (it was released).
 func (b *Beater) DropLock() {
 	b.mu.Lock()
+	b.seq++
 	b.lock = nil
 	b.mu.Unlock()
 }
@@ -223,6 +236,7 @@ func (b *Beater) DropLock() {
 // held, but the run is alive and must not be talked over.
 func (b *Beater) SetRolling(on bool) {
 	b.mu.Lock()
+	b.seq++
 	b.rolling = on
 	if on {
 		b.lock = nil
@@ -230,7 +244,7 @@ func (b *Beater) SetRolling(on bool) {
 	}
 	b.mu.Unlock()
 	if on {
-		b.beat(context.Background())
+		b.beat(b.bctx)
 	}
 }
 
@@ -241,9 +255,18 @@ func (b *Beater) Lost() bool {
 	return b.lost
 }
 
-func (b *Beater) beat(ctx context.Context) {
+// current is whether nothing the beater vouches for has changed since seq.
+func (b *Beater) current(seq uint64) bool {
 	b.mu.Lock()
-	l, rolling, lost := b.lock, b.rolling, b.lost
+	defer b.mu.Unlock()
+	return b.seq == seq
+}
+
+func (b *Beater) beat(ctx context.Context) {
+	b.beatMu.Lock()
+	defer b.beatMu.Unlock()
+	b.mu.Lock()
+	l, rolling, lost, seq := b.lock, b.rolling, b.lost, b.seq
 	command, target := b.command, b.target
 	b.mu.Unlock()
 	if lost {
@@ -255,19 +278,25 @@ func (b *Beater) beat(ctx context.Context) {
 		// Before vouching for the lock, make sure it is still ours. A run
 		// whose lock was force-released and taken by another must not go on
 		// writing over the new owner's heartbeat.
-		if err := l.Check(ctx); err != nil {
-			if errors.Is(err, ErrLockLost) {
-				b.mu.Lock()
-				b.lost = true
+		if err := l.Check(ctx); err != nil && errors.Is(err, ErrLockLost) {
+			// The lock may have been let go on purpose while this was reading
+			// it (DropLock, or the next node's HoldLock): then it is not lost,
+			// and whoever changed things writes the heartbeat that matters.
+			b.mu.Lock()
+			if b.seq != seq {
 				b.mu.Unlock()
-				b.cfg.Warn("heartbeat stopped: %v", err)
-			}
-			// A read that merely failed is not a reason to stop.
-			if errors.Is(err, ErrLockLost) {
 				return
 			}
+			b.lost = true
+			b.mu.Unlock()
+			b.cfg.Warn("heartbeat stopped: %v", err)
+			return
 		}
+		// A read that merely failed is not a reason to stop.
 		hb.LockSum = l.Sum()
+	}
+	if !b.current(seq) {
+		return // what this would vouch for is already out of date
 	}
 	raw, err := json.MarshalIndent(hb, "", "  ")
 	if err != nil {
@@ -305,6 +334,8 @@ func (b *Beater) Stop() {
 	b.stopOnce.Do(func() {
 		b.cancel()
 		<-b.done
+		b.beatMu.Lock()
+		defer b.beatMu.Unlock()
 		b.mu.Lock()
 		last, written := b.lastSum, b.written
 		b.mu.Unlock()
@@ -313,9 +344,19 @@ func (b *Beater) Stop() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if err := b.cfg.Store.RemoveIf(ctx, heartbeatName, last); err != nil &&
-			!errors.Is(err, ErrNotExist) && !errors.Is(err, ErrMismatch) {
-			b.cfg.Warn("could not remove the heartbeat: %v", err)
+		// One dropped connection must not leave a heartbeat that blocks the
+		// next command for minutes: an unclear outcome is looked at again, as
+		// Lock.ReleaseCtx does.
+		var err error
+		for i := 0; i < 3; i++ {
+			err = b.cfg.Store.RemoveIf(ctx, heartbeatName, last)
+			if err == nil || errors.Is(err, ErrNotExist) || errors.Is(err, ErrMismatch) {
+				return
+			}
+			if !errors.Is(err, ErrAmbiguous) {
+				break
+			}
 		}
+		b.cfg.Warn("could not remove the heartbeat: %v", err)
 	})
 }
