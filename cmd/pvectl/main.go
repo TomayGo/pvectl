@@ -178,7 +178,11 @@ func (g *globals) newEnv(ctx context.Context, target string) (*plan.Env, *plog.L
 		lg.Close()
 		return nil, nil, err
 	}
-	e.StateDir = g.stateDir
+	// NewEnv already took the directory from the store it was given; this
+	// is only for an Env built without one.
+	if deps.Store == nil {
+		e.StateDir = g.stateDir
+	}
 	if lg.Path != "" {
 		lg.Debugf("transcript: %s", lg.Path)
 	}

@@ -194,6 +194,7 @@ func (g *globals) runNodeOp(ctx context.Context, target, command string, fromRol
 	}
 	r, err := plan.NewRunner(e, command)
 	if err != nil {
+		g.dropLock()
 		abandonRun(e, false)
 		return err
 	}
@@ -208,6 +209,7 @@ func (g *globals) runNodeOp(ctx context.Context, target, command string, fromRol
 		e.Log.Plain("(dry run) walking the plan read-only:")
 	}
 	if err := e.Confirm(ctx, confirmPrompt(e, command)); err != nil {
+		g.dropLock()
 		abandonRun(e, !r.Continued)
 		return fmt.Errorf("%w: %v", errNotStarted, err)
 	}

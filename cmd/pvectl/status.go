@@ -252,13 +252,22 @@ func (g *globals) refuseIfRunning(ctx context.Context, st state.Store) error {
 		return nil
 	}
 	hb, err := state.ReadHeartbeat(ctx, st)
-	if err != nil || hb == nil || hb.Token == g.runToken {
+	if err != nil {
+		// Not knowing whether a run is alive is not the same as no run: refuse
+		// rather than take a lock away on a guess.
+		return fmt.Errorf("cannot tell whether a run is still going (reading the heartbeat: %w); retry, or pass --force if you know it is dead", err)
+	}
+	if hb == nil || hb.Token == g.runToken {
 		return nil
 	}
 	_, raw, perr := state.PeekRawIn(ctx, st)
 	now := time.Now()
 	alive := false
 	switch {
+	case perr != nil && raw == nil:
+		// The lock file could not be read at all: the fresh heartbeat is all
+		// there is to go on.
+		alive = hb.Age(now) <= state.DefaultHeartbeatMaxAge
 	case raw == nil:
 	case perr != nil:
 		alive = hb.Age(now) <= state.DefaultHeartbeatMaxAge
@@ -309,12 +318,21 @@ taken over without --force.`),
 			if err := g.acquireLock(ctx, e, st.Command); err != nil {
 				return err
 			}
+			// A lock this resume took itself (there was none) must not be left
+			// behind when it goes no further; one it adopted is the run's own and
+			// stays.
+			giveUp := func() {
+				g.dropLock()
+				abandonRun(e, false)
+			}
 			r, err := plan.ResumeRunner(e, st)
 			if err != nil {
+				giveUp()
 				return err
 			}
 			e.State.SetDryRun(e.Opts.DryRun)
 			if err := e.Confirm(ctx, fmt.Sprintf("About to resume %s %s.", st.Command, st.Target)); err != nil {
+				giveUp()
 				return err
 			}
 			start := time.Now()
@@ -703,9 +721,31 @@ func doctorRun(ctx context.Context, e *plan.Env, fix, force bool, runToken strin
 	lg.Plain("pvectl doctor (from %s)%s", e.Self, map[bool]string{true: " --fix", false: ""}[fix])
 	lg.Plain("")
 
-	held, raw, _ := state.PeekRawIn(ctx, e.Stor())
-	st, _ := state.LoadStateIn(ctx, e.Stor())
-	hb, _ := state.ReadHeartbeat(ctx, e.Stor())
+	held, raw, lerr := state.PeekRawIn(ctx, e.Stor())
+	st, serr := state.LoadStateIn(ctx, e.Stor())
+	hb, herr := state.ReadHeartbeat(ctx, e.Stor())
+	// A store that cannot be read says nothing about whether a run is open. Do
+	// not mistake that for "no lock, no run": report it and clear nothing.
+	unreadable := false
+	if lerr != nil && raw == nil {
+		lg.Plain("[fail] lock         : cannot read: %v", lerr)
+		unreadable = true
+	}
+	if serr != nil {
+		lg.Plain("[fail] state.json   : cannot read: %v", serr)
+		unreadable = true
+	}
+	if herr != nil {
+		lg.Plain("[fail] heartbeat    : cannot read: %v", herr)
+		unreadable = true
+	}
+	if unreadable {
+		if fix {
+			lg.Plain("The state could not be read, so a maintenance may be open: --fix is off and doctor will clear nothing.")
+			lg.Plain("")
+		}
+		fix = false
+	}
 	now := time.Now()
 	foreign := hb != nil && hb.Token != runToken
 	facts := doctorFacts{held: held, raw: raw, st: st, force: force}
@@ -719,7 +759,10 @@ func doctorRun(ctx context.Context, e *plan.Env, fix, force bool, runToken strin
 	facts.inProgress = (held != nil && !facts.staleLock) || (st != nil && !st.Finished)
 	facts.heartbeatFresh = foreign && hb.Age(now) <= state.DefaultHeartbeatMaxAge
 	switch {
-	case !foreign || raw == nil:
+	case !foreign:
+	case lerr != nil && raw == nil:
+		facts.alive = facts.heartbeatFresh
+	case raw == nil:
 	case held != nil:
 		facts.alive = hb.VouchesForLock(state.LockSum(raw), now, 0)
 	default:

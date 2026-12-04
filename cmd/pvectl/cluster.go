@@ -338,7 +338,13 @@ func (g *globals) waitQuiet(ctx context.Context, gate *plan.Env, node string) er
 // that was interrupted on one of the nodes the rolling run is about to do.
 func refuseOpenRun(ctx context.Context, store state.Store, remaining []string) error {
 	st, err := state.LoadStateIn(ctx, store)
-	if err != nil || st == nil || st.Finished {
+	if err != nil {
+		// A state.json that cannot be read may well record an open run; going
+		// on would have the first node overwrite it.
+		return fmt.Errorf("cannot tell whether an interrupted run is recorded (reading state.json: %w); "+
+			"fix that, or remove the file by hand if it is garbage, and run this again", err)
+	}
+	if st == nil || st.Finished {
 		return nil
 	}
 	for _, n := range remaining {

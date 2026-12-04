@@ -62,7 +62,7 @@ and that the Talos VM ids match.`),
 			if len(problems) > 0 {
 				return fmt.Errorf("%d problem(s) in %s", len(problems), source)
 			}
-			fmt.Printf("  [ok]   %s is internally consistent\n", g.configPath)
+			fmt.Printf("  [ok]   %s is internally consistent\n", source)
 
 			// validate is how a node missing from the definition finds out; it
 			// must run there.

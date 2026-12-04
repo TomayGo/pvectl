@@ -31,11 +31,14 @@ import (
 
 // handoffSkip are the flags not forwarded to the peer: the hand-off adds its
 // own --yes and --handoff-from, the Talos target is recorded in rolling.json
-// and inherited from there, and --restart would throw away the very progress
-// the peer is meant to continue.
+// and inherited from there, --restart would throw away the very progress
+// the peer is meant to continue, --force would switch off the peer's own
+// look at other pvectl runs (the hand-off passes with --handoff-from alone),
+// and --offcluster-config would make the peer behave as an off-cluster host.
 var handoffSkip = map[string]bool{
 	"restart": true, "yes": true, "dry-run": true, "no-handoff": true, "handoff-from": true,
 	"talos-version": true, "talos-image": true,
+	"force": true, "offcluster-config": true,
 }
 
 // forwardedFlags re-renders every flag the operator set (global ones included:

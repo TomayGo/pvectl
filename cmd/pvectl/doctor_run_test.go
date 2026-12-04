@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -213,4 +214,46 @@ func TestDoctorReportsWhatItCannotRead(t *testing.T) {
 		"",
 		"Nothing to clean up.",
 	)
+}
+
+// readFailStore is a store whose reads fail for the named files: a transport
+// that is down while the PVE and Kubernetes APIs are up.
+type readFailStore struct {
+	state.Store
+	fail map[string]bool
+}
+
+func (s readFailStore) Read(ctx context.Context, name string) ([]byte, error) {
+	if s.fail[name] {
+		return nil, errors.New("connection timed out")
+	}
+	return s.Store.Read(ctx, name)
+}
+
+// A state store that cannot be read says nothing about whether a maintenance
+// is open, so --fix must not clear anything: not the ceph flags, not the
+// cordons, not the silences.
+func TestDoctorFixDoesNothingWhenTheStoreCannotBeRead(t *testing.T) {
+	for _, name := range []string{"maintenance.lock", "state.json", "heartbeat.json"} {
+		t.Run(name, func(t *testing.T) {
+			w, e := leftovers(t)
+			e.Store = readFailStore{Store: state.LocalStore{Dir: e.StateDir}, fail: map[string]bool{name: true}}
+			if err := runDoctor(context.Background(), e, true); err != nil {
+				t.Fatal(err)
+			}
+			out := strings.Join(w.lines(), "|")
+			if !strings.Contains(out, "[fail]") || !strings.Contains(out, "--fix is off") {
+				t.Errorf("the unreadable store was not reported: %s", out)
+			}
+			if len(w.pve.Writes()) != 0 || len(w.commands()) != 0 || len(w.proxy.writes()) != 0 {
+				t.Errorf("doctor changed things it could not vouch for: %v %v %v", w.pve.Writes(), w.commands(), w.proxy.writes())
+			}
+			if got := w.cordoned(); len(got) != 1 {
+				t.Errorf("cordoned %v, want talos-a still cordoned", got)
+			}
+			if !exists(t, e.StateDir, "maintenance.lock") {
+				t.Error("the lock must be left alone")
+			}
+		})
+	}
 }
