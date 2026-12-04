@@ -84,7 +84,7 @@ func TestHandoffProbe(t *testing.T) {
 		t.Errorf("ssh options %v", got)
 	}
 	want := "/usr/local/bin/pvectl --version; command -v systemd-run >/dev/null || echo no-systemd-run; " +
-		"test -s " + filepath.Join(f.h.stateDir, "rolling.json") + " && echo progress-ok; true"
+		"test -s " + remote.Quote(filepath.Join(f.h.stateDir, "rolling.json")) + " && echo progress-ok; true"
 	if got := calls[0].Script(); got != want {
 		t.Errorf("script:\n got %s\nwant %s", got, want)
 	}
@@ -147,7 +147,7 @@ func TestHandOffStartsTheRunOnAPeer(t *testing.T) {
 	unit := regexpFind(t, `--unit=(pvectl-rolling-reboot-\d{8}-\d{6}) `, start)
 	wantStart := "systemd-run --quiet --collect --uid=root --unit=" + unit +
 		" '--description=pvectl rolling reboot (handed off from node-a)' -- " +
-		f.exe + " rolling reboot cluster --yes --handoff-from=node-a --timeout-up=20m0s"
+		remote.Quote(f.exe) + " rolling reboot cluster --yes --handoff-from=node-a --timeout-up=20m0s"
 	if start != wantStart {
 		t.Errorf("start command:\n got %s\nwant %s", start, wantStart)
 	}
