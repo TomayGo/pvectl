@@ -123,3 +123,41 @@ func TestLineWriterSplitsLikeScanLines(t *testing.T) {
 		t.Errorf("LineWriter %q, bufio.Scanner %q", got, viaScanner)
 	}
 }
+
+// Run and RunInput, like Stream, tell a command that never started from one
+// that ran and failed -- the pool decides what to retry by it.
+func TestExecRunInputAndStartErrors(t *testing.T) {
+	ctx := context.Background()
+	out, errb, err := Exec{}.RunInput(ctx, []byte("hello\n"), "sh", "-c", "cat; echo oops >&2; exit 4")
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 4 {
+		t.Errorf("error %v, want exit status 4", err)
+	}
+	if string(out) != "hello\n" || string(errb) != "oops\n" {
+		t.Errorf("stdout %q stderr %q must be kept apart", out, errb)
+	}
+	var se *StartError
+	if _, _, err := (Exec{}).RunInput(ctx, nil, "/nonexistent/pvectl-test-binary"); !errors.As(err, &se) {
+		t.Errorf("RunInput of a missing binary: %v (%T), want a *StartError", err, err)
+	}
+	if _, err := (Exec{}).Run(ctx, "/nonexistent/pvectl-test-binary"); !errors.As(err, &se) {
+		t.Errorf("Run of a missing binary: %v (%T), want a *StartError", err, err)
+	}
+	// A command that ran and failed is not a StartError.
+	if _, err := (Exec{}).Run(ctx, "sh", "-c", "exit 1"); errors.As(err, &se) {
+		t.Errorf("a failed command is not a StartError: %v", err)
+	}
+}
+
+// Whether or not children get a process group of their own, they run the same.
+func TestExecOwnProcessGroupStillRuns(t *testing.T) {
+	x := Exec{OwnProcessGroup: true}
+	out, err := x.Run(context.Background(), "sh", "-c", "echo grouped")
+	if err != nil || string(out) != "grouped\n" {
+		t.Errorf("out %q err %v", out, err)
+	}
+	o, _, err := x.RunInput(context.Background(), []byte("in"), "sh", "-c", "cat")
+	if err != nil || string(o) != "in" {
+		t.Errorf("RunInput out %q err %v", o, err)
+	}
+}

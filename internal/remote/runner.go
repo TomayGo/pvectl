@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os/exec"
@@ -17,6 +18,10 @@ type Runner interface {
 	// connected to the given writers. A command that could not be started at
 	// all fails with a *StartError.
 	Stream(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error
+	// RunInput runs the command to completion with stdin as its standard
+	// input and returns its stdout and stderr separately. A command that could
+	// not be started at all fails with a *StartError.
+	RunInput(ctx context.Context, stdin []byte, name string, args ...string) (stdout, stderr []byte, err error)
 }
 
 // StartError reports that a command never ran: the binary is missing, or the
@@ -28,14 +33,35 @@ func (e *StartError) Error() string { return e.Err.Error() }
 func (e *StartError) Unwrap() error { return e.Err }
 
 // Exec is the Runner that really runs things, through os/exec.
-type Exec struct{}
-
-func (Exec) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+type Exec struct {
+	// OwnProcessGroup starts each child in a process group of its own, so the
+	// SIGHUP a vanishing terminal sends to its foreground group does not
+	// reach it. Only the off-cluster bastion sets this; it has no effect where
+	// process groups do not exist.
+	OwnProcessGroup bool
 }
 
-func (Exec) Stream(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
+func (x Exec) command(ctx context.Context, name string, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if x.OwnProcessGroup {
+		ownProcessGroup(cmd)
+	}
+	return cmd
+}
+
+func (x Exec) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := x.command(ctx, name, args)
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	if err := cmd.Start(); err != nil {
+		return nil, &StartError{Err: err}
+	}
+	err := cmd.Wait()
+	return buf.Bytes(), err
+}
+
+func (x Exec) Stream(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
+	cmd := x.command(ctx, name, args)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
 		return &StartError{Err: err}
@@ -43,10 +69,27 @@ func (Exec) Stream(ctx context.Context, stdout, stderr io.Writer, name string, a
 	return cmd.Wait()
 }
 
+func (x Exec) RunInput(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, error) {
+	cmd := x.command(ctx, name, args)
+	var out, errb bytes.Buffer
+	cmd.Stdin = bytes.NewReader(stdin)
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Start(); err != nil {
+		return nil, nil, &StartError{Err: err}
+	}
+	err := cmd.Wait()
+	return out.Bytes(), errb.Bytes(), err
+}
+
 // SSHArgs is the argument list for running script on h: Args(h), then the
 // script as the single remote command.
 func SSHArgs(h Host, script string) []string {
-	return append(Args(h), script)
+	return SSHArgsWith(h, DefaultSSHOptions(), script)
+}
+
+// SSHArgsWith is SSHArgs under the given ssh options.
+func SSHArgsWith(h Host, o SSHOptions, script string) []string {
+	return append(ArgsWith(h, o), script)
 }
 
 // LineWriter splits what is written to it into lines and hands each one,
