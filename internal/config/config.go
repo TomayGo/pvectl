@@ -135,10 +135,16 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
+	return Parse(b, path)
+}
+
+// Parse reads a config from bytes already in hand -- the off-cluster host gets
+// its copy over ssh. name is only for messages.
+func Parse(b []byte, name string) (*Config, error) {
 	var c Config
 	dec := yaml.Unmarshal
 	if err := dec(b, &c); err != nil {
-		return nil, fmt.Errorf("parse config %s: %w", path, err)
+		return nil, fmt.Errorf("parse config %s: %w", name, err)
 	}
 	c.applyDefaults()
 	return &c, nil
