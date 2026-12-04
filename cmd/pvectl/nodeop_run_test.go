@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -377,6 +378,33 @@ func TestBadCommandLinesBuildNothing(t *testing.T) {
 		if b.target != "" {
 			t.Errorf("%v: an Env was built", args)
 		}
+	}
+}
+
+// A rolling.json that cannot be read is not a missing one: without --restart the
+// run stops before building anything, rather than starting from the first node.
+// With --restart it warns and goes on from the first node.
+func TestRollingStopsOnAnUnreadableRecordUnlessRestart(t *testing.T) {
+	c := newCLI(t, newWorld(t))
+	c.refuse = errStop
+	if err := (state.LocalStore{Dir: c.stateDir}).WriteAtomic(context.Background(), "rolling.json", []byte("{torn")); err != nil {
+		t.Fatal(err)
+	}
+	err := c.run("rolling", "reboot", "cluster", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "cannot tell whether a rolling run is in progress (reading rolling.json: ") ||
+		!strings.Contains(err.Error(), "--restart") {
+		t.Fatalf("error %v", err)
+	}
+	if errors.Is(err, errStop) || len(c.built) != 0 {
+		t.Errorf("the run went on past an unreadable record: %v, built %+v", err, c.built)
+	}
+
+	err = c.run("rolling", "reboot", "cluster", "--yes", "--restart")
+	if !errors.Is(err, errStop) || !strings.HasPrefix(err.Error(), "rolling reboot stopped at node-c: ") {
+		t.Fatalf("--restart must start from the first node; got %v", err)
+	}
+	if !anyContains(c.transcript(), "ignoring unreadable rolling.json (--restart)") {
+		t.Errorf("no warning in %v", c.transcript())
 	}
 }
 

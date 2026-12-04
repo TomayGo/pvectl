@@ -9,7 +9,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -20,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/TomayGo/pvectl/internal/config"
+	"github.com/TomayGo/pvectl/internal/hostctx"
 	plog "github.com/TomayGo/pvectl/internal/log"
 	"github.com/TomayGo/pvectl/internal/plan"
 	"github.com/TomayGo/pvectl/internal/remote"
@@ -35,21 +35,57 @@ var version = "dev"
 // state.
 type globals struct {
 	configPath string
-	logDir     string
-	verbose    bool
-	opts       plan.Options
+	// configExplicit records that --config was given, which off the cluster
+	// means "read this file" rather than "read it from a node".
+	configExplicit bool
+	logDir         string
+	verbose        bool
+	opts           plan.Options
 	// stateDir is where the lock, state.json and rolling.json live. There is
 	// no flag for it: it is state.Dir unless a test points it elsewhere.
 	stateDir string
 	// buildEnv wires up the clients a command works through. It is
 	// plan.NewEnv unless a test hands the command an Env made of fakes.
-	buildEnv func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options) (*plan.Env, error)
+	buildEnv func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options, deps plan.EnvDeps) (*plan.Env, error)
 	// ssh is what a rolling hand-off runs ssh through.
 	ssh remote.Runner
+
+	// offConfigPath is --offcluster-config: run as the off-cluster host with
+	// these settings, wherever this is. For testing and verification.
+	offConfigPath string
+	// force is --force: go ahead although another pvectl's heartbeat says it
+	// is still running.
+	force bool
+	// runtime is where pvectl runs. Decided on first use by detect; a test may
+	// set it, which skips the detection.
+	runtime           *hostctx.Runtime
+	runtimeFromDetect bool
+	detect            func(offPath string, warn func(string)) (*hostctx.Runtime, error)
+	detectWarnings    []string
+	// allowUnknownNode lets a cluster node that the definition does not list
+	// run: the commands that are how it gets listed.
+	allowUnknownNode bool
+	// store, if set, replaces the lock and state directory (a test).
+	store    state.Store
+	sshStore *state.SSHStore
+	pool     *remote.Pool
+	// poolRunner runs the bastion's ssh; nil means remote.Exec.
+	poolRunner remote.Runner
+	// runToken identifies this process in its heartbeat and in the locks it
+	// takes, so that it never mistakes its own heartbeat for a rival's.
+	runToken string
+	beat     *state.Beater
+	// heartbeatEvery overrides the heartbeat interval (a test).
+	heartbeatEvery time.Duration
+	// nodeOp and settle replace the per-node work of a rolling run and the HA
+	// gate between nodes (tests of the rolling logic itself).
+	nodeOp func(ctx context.Context, node, command string, fromRolling bool) error
+	settle func(ctx context.Context, gate *plan.Env, node string) error
 }
 
 func newGlobals() *globals {
-	return &globals{opts: plan.DefaultOptions(), stateDir: state.Dir, buildEnv: plan.NewEnv, ssh: remote.Exec{}}
+	return &globals{opts: plan.DefaultOptions(), stateDir: state.Dir, buildEnv: plan.NewEnv, ssh: remote.Exec{},
+		runToken: state.NewToken()}
 }
 
 func main() {
@@ -85,7 +121,14 @@ Every operation is the same list of steps executed by the same runner, so
 	}
 
 	pf := root.PersistentFlags()
-	pf.StringVar(&g.configPath, "config", config.DefaultPath, "cluster definition")
+	g.configPath = config.DefaultPath
+	pf.Var(&trackedString{p: &g.configPath, set: &g.configExplicit}, "config",
+		"cluster definition (a file; off the cluster the default is read from a node over ssh)")
+	pf.Lookup("config").DefValue = config.DefaultPath
+	pf.StringVar(&g.offConfigPath, "offcluster-config", "", "run as an off-cluster host with these settings (for testing)")
+	_ = pf.MarkHidden("offcluster-config")
+	pf.BoolVar(&g.force, "force", false,
+		"go ahead although another pvectl's heartbeat says it is still running (resume, abort, doctor --fix, taking over a lock)")
 	pf.StringVar(&g.logDir, "log-dir", plog.DefaultDir, "directory for the run transcript")
 	pf.BoolVarP(&g.verbose, "verbose", "v", false, "show every API call and wait probe")
 	pf.BoolVar(&g.opts.DryRun, "dry-run", false, "read everything, change nothing")
@@ -124,49 +167,22 @@ Every operation is the same list of steps executed by the same runner, so
 	return root
 }
 
-// setup loads the config, opens the transcript and validates the skip list.
-// Every command starts here so that a typo in --skip-check fails before
-// anything is touched, rather than silently skipping nothing.
-func (g *globals) setup() (*config.Config, *plog.Logger, error) {
-	for _, s := range g.opts.SkipChecks {
-		if !plan.ValidCheckName(s) {
-			return nil, nil, fmt.Errorf("unknown check %q; valid names: %s", s, strings.Join(plan.CheckNames, ", "))
-		}
-	}
-	if err := plan.ValidateUpgradeOptions(g.opts); err != nil {
-		return nil, nil, err
-	}
-	cfg, err := config.Load(g.configPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	if errs := cfg.Validate(); len(errs) > 0 {
-		var b strings.Builder
-		b.WriteString("config is invalid:\n")
-		for _, e := range errs {
-			fmt.Fprintf(&b, "  - %v\n", e)
-		}
-		return nil, nil, errors.New(strings.TrimRight(b.String(), "\n"))
-	}
-	lg := plog.New(g.logDir, g.verbose)
-	if cfg.Cluster.Rolling.SettleTimeout.D() > 0 && g.opts.TimeoutSettle == plan.DefaultOptions().TimeoutSettle {
-		g.opts.TimeoutSettle = cfg.Cluster.Rolling.SettleTimeout.D()
-	}
-	return cfg, lg, nil
-}
-
 // newEnv is the common path for commands that act on one node.
-func (g *globals) newEnv(target string) (*plan.Env, *plog.Logger, error) {
-	cfg, lg, err := g.setup()
+func (g *globals) newEnv(ctx context.Context, target string) (*plan.Env, *plog.Logger, error) {
+	cfg, lg, deps, err := g.setup(ctx, target)
 	if err != nil {
 		return nil, nil, err
 	}
-	e, err := g.buildEnv(cfg, target, lg, g.opts)
+	e, err := g.buildEnv(cfg, target, lg, g.opts, deps)
 	if err != nil {
 		lg.Close()
 		return nil, nil, err
 	}
-	e.StateDir = g.stateDir
+	// NewEnv already took the directory from the store it was given; this
+	// is only for an Env built without one.
+	if deps.Store == nil {
+		e.StateDir = g.stateDir
+	}
 	if lg.Path != "" {
 		lg.Debugf("transcript: %s", lg.Path)
 	}

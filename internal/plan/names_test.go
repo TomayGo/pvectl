@@ -40,7 +40,7 @@ func TestStepNamesAreStable(t *testing.T) {
 func TestCheckNamesAreStable(t *testing.T) {
 	want := []string{"cluster-lock", "quorum", "nodes-online", "self-host", "ceph-health", "ceph-pgs", "ceph-flags",
 		"k8s-ready", "k8s-drain", "etcd", "ha-capacity", "ha-affinity", "tasks", "guests", "ssh-path",
-		"ephemeral-data", "apt-plan", "talos-target"}
+		"ephemeral-data", "apt-plan", "talos-target", "peer-version", "ca-sync", "hostkeys-sync"}
 	if !reflect.DeepEqual(CheckNames, want) {
 		t.Errorf("check names:\n got %v\nwant %v", CheckNames, want)
 	}

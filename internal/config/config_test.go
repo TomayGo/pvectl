@@ -2,6 +2,9 @@ package config
 
 import (
 	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -101,4 +104,29 @@ func contains(s, sub string) bool {
 
 func writeFile(path, body string) error {
 	return os.WriteFile(path, []byte(body), 0o600)
+}
+
+// The off-cluster host gets config.yaml over ssh, so parsing is separate from
+// reading a file, and gives the same result.
+func TestParseMatchesLoad(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.yaml")
+	const y = "cluster:\n  endpoints: [192.0.2.1]\nnodes:\n  pve-1: {lan_ip: 192.0.2.1}\n"
+	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Parse([]byte(y), "from ssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a, b) || b.Cluster.SecretsDir != "/etc/pvectl" {
+		t.Errorf("Load %+v, Parse %+v", a, b)
+	}
+	if _, err := Parse([]byte("nodes: ["), "from ssh"); err == nil || !strings.Contains(err.Error(), "from ssh") {
+		t.Errorf("a parse error must name its source: %v", err)
+	}
 }

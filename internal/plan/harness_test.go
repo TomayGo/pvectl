@@ -9,6 +9,7 @@ import (
 
 	"github.com/TomayGo/pvectl/internal/config"
 	plog "github.com/TomayGo/pvectl/internal/log"
+	"github.com/TomayGo/pvectl/internal/pve"
 	"github.com/TomayGo/pvectl/internal/pve/pvetest"
 	"github.com/TomayGo/pvectl/internal/remote/remotetest"
 	"github.com/TomayGo/pvectl/internal/state"
@@ -49,7 +50,14 @@ type testEnv struct {
 // state.json already created for it (in memory; nothing is saved yet).
 func newTestEnv(t *testing.T, command string) *testEnv {
 	t.Helper()
+	return newTestEnvWith(t, command)
+}
+
+// newTestEnvWith is newTestEnv with extra options for the PVE clients.
+func newTestEnvWith(t *testing.T, command string, opts ...pve.Option) *testEnv {
+	t.Helper()
 	te := &testEnv{pve: pvetest.New(t), cmd: &remotetest.Fake{}, out: &bytes.Buffer{}}
+	te.pve.Options = opts
 	te.pve.Runner = te.cmd
 	te.pve.JSON("GET", "/version", `{"version":"9.2.4"}`)
 	cfg := fixtureConfig()

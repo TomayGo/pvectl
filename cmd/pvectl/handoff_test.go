@@ -19,7 +19,8 @@ func TestForwardedFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := []string{"--restart", "--yes", "--talos-version=latest", "--skip-check=ceph-health",
-		"--skip-check=tasks", "--timeout-up=20m", "-v", "--log-dir=/tmp/x y"}
+		"--skip-check=tasks", "--timeout-up=20m", "-v", "--log-dir=/tmp/x y",
+		"--force", "--offcluster-config=/tmp/o.yaml"}
 	if err := cmd.ParseFlags(args); err != nil {
 		t.Fatal(err)
 	}

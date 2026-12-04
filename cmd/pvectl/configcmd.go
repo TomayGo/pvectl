@@ -25,10 +25,11 @@ func (g *globals) configShowCmd() *cobra.Command {
 		Short: "Print the effective configuration after defaults",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(g.configPath)
+			cfg, source, err := g.topology(cmd.Context())
 			if err != nil {
 				return err
 			}
+			fmt.Fprintf(os.Stderr, "(cluster definition read from %s)\n", source)
 			b, err := cfg.Marshal()
 			if err != nil {
 				return err
@@ -50,7 +51,7 @@ exists, that each configured guest is really on the node it is listed under,
 and that the Talos VM ids match.`),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(g.configPath)
+			cfg, source, err := g.topology(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -59,11 +60,14 @@ and that the Talos VM ids match.`),
 				fmt.Printf("  [FAIL] %v\n", e)
 			}
 			if len(problems) > 0 {
-				return fmt.Errorf("%d problem(s) in %s", len(problems), g.configPath)
+				return fmt.Errorf("%d problem(s) in %s", len(problems), source)
 			}
-			fmt.Printf("  [ok]   %s is internally consistent\n", g.configPath)
+			fmt.Printf("  [ok]   %s is internally consistent\n", source)
 
-			e, lg, err := g.newEnv("")
+			// validate is how a node missing from the definition finds out; it
+			// must run there.
+			g.allowUnknownNode = true
+			e, lg, err := g.newEnv(cmd.Context(), "")
 			if err != nil {
 				return err
 			}
@@ -81,6 +85,25 @@ and that the Talos VM ids match.`),
 			return nil
 		},
 	}
+}
+
+// topology reads the cluster definition for the commands that only show or
+// check it, and says where it came from. They must keep working where a full
+// setup would refuse, so a host that is neither a node nor the bastion falls
+// back to the file, as it always did.
+func (g *globals) topology(ctx context.Context) (*config.Config, string, error) {
+	if !g.configExplicit {
+		if rt := g.quietRuntime(); rt != nil && rt.IsOffCluster() {
+			store := g.stateStore(rt, g.hostPool(rt))
+			cfg, err := g.loadConfig(ctx, rt, store)
+			if err != nil {
+				return nil, "", err
+			}
+			return cfg, store.Where() + "/config.yaml", nil
+		}
+	}
+	cfg, err := config.Load(g.configPath)
+	return cfg, g.configPath, err
 }
 
 // crossCheck compares the config against what the cluster actually reports.
@@ -141,7 +164,18 @@ guest, and which guests need starting again because they have no onboot flag.
 Existing values for those are carried over from the current config.`),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, lg, err := g.newEnv("")
+			// Writing goes to pmxcfs, which is the nodes' to write: not from
+			// the bastion, and refused before anything is read.
+			if write {
+				if err := g.refuseOffCluster("config discover --write",
+					"/etc/pve/pvectl/config.yaml is written on a node"); err != nil {
+					return err
+				}
+			}
+			// discover is how a node gets into the definition: it must run on
+			// a node the definition does not list yet.
+			g.allowUnknownNode = true
+			e, lg, err := g.newEnv(cmd.Context(), "")
 			if err != nil {
 				// Discovery must still work before a config exists.
 				return err

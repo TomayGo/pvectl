@@ -2,6 +2,7 @@ package pve
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -61,6 +62,9 @@ func (c *Client) ClusterStatus(ctx context.Context) (*ClusterStatus, error) {
 	}
 	sort.Strings(st.Online)
 	sort.Strings(st.Offline)
+	if c.onCluster != nil {
+		c.onCluster(st)
+	}
 	return st, nil
 }
 
@@ -213,7 +217,14 @@ type HAResource struct {
 	State  string `json:"state"`
 	Group  string `json:"group"`
 	Digest string `json:"digest"`
+	// Failback is whether the CRM moves the resource back to its preferred
+	// node by itself. Absent means PVE's default, on.
+	Failback *flexBool `json:"failback,omitempty"`
 }
+
+// FailsBack reports whether the resource returns to its preferred node by
+// itself; PVE's default is yes.
+func (r HAResource) FailsBack() bool { return r.Failback == nil || bool(*r.Failback) }
 
 func (c *Client) HAResources(ctx context.Context) ([]HAResource, error) {
 	var out []HAResource
@@ -318,6 +329,54 @@ func (c *Client) Resources(ctx context.Context, kind string) ([]Resource, error)
 	var out []Resource
 	err := c.Get(ctx, "/cluster/resources", v, &out)
 	return out, err
+}
+
+// GuestNode says which node a guest is on right now.
+func (c *Client) GuestNode(ctx context.Context, vmid int) (string, error) {
+	all, err := c.Resources(ctx, "vm")
+	if err != nil {
+		return "", err
+	}
+	for _, r := range all {
+		if r.VMID == vmid {
+			if r.Node == "" {
+				return "", fmt.Errorf("guest %d has no node in the cluster resources", vmid)
+			}
+			return r.Node, nil
+		}
+	}
+	return "", fmt.Errorf("guest %d is not in the cluster resources", vmid)
+}
+
+// MigratePrecondition is what GET /nodes/{node}/qemu/{vmid}/migrate says about
+// moving a running VM. Only whether anything pins it to the node matters, so
+// the lists are kept as raw JSON and only counted: their elements are objects
+// in some versions and strings in others.
+type MigratePrecondition struct {
+	LocalDisks     []json.RawMessage `json:"local_disks"`
+	LocalResources []json.RawMessage `json:"local_resources"`
+}
+
+// Blockers lists, in words, what stops the guest from being live-migrated.
+func (m *MigratePrecondition) Blockers() []string {
+	var out []string
+	if n := len(m.LocalDisks); n > 0 {
+		out = append(out, fmt.Sprintf("%d local disk(s)", n))
+	}
+	if n := len(m.LocalResources); n > 0 {
+		out = append(out, fmt.Sprintf("%d local resource(s) (passthrough)", n))
+	}
+	return out
+}
+
+// MigratePreconditions asks whether the VM can be migrated away from node.
+func (c *Client) MigratePreconditions(ctx context.Context, node string, vmid int) (*MigratePrecondition, error) {
+	var m MigratePrecondition
+	p := fmt.Sprintf("/nodes/%s/qemu/%d/migrate", url.PathEscape(node), vmid)
+	if err := c.Get(ctx, p, nil, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
 }
 
 // GuestsOn returns the running guests on a node, keyed by vmid.

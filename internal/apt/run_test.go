@@ -120,7 +120,7 @@ func TestSSHNotStarting(t *testing.T) {
 	}}
 	c := NewWithRunner(plog.Discard(), false, run)
 	_, err := c.Kernel(context.Background(), host)
-	if err == nil || err.Error() != `ssh 192.0.2.11: exec: "ssh": executable file not found in $PATH` {
+	if err == nil || err.Error() != "ssh 192.0.2.11: "+notFound.Error() {
 		t.Errorf("error %v", err)
 	}
 	if !errors.Is(err, exec.ErrNotFound) {

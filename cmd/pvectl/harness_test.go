@@ -22,6 +22,7 @@ import (
 
 	"github.com/TomayGo/pvectl/internal/alert"
 	"github.com/TomayGo/pvectl/internal/config"
+	"github.com/TomayGo/pvectl/internal/hostctx"
 	"github.com/TomayGo/pvectl/internal/k8s"
 	plog "github.com/TomayGo/pvectl/internal/log"
 	"github.com/TomayGo/pvectl/internal/plan"
@@ -270,10 +271,14 @@ type builtEnv struct {
 
 func newCLI(t *testing.T, w *world) *cli {
 	t.Helper()
+	adoptVerifyDelay = 0
 	c := &cli{t: t, g: newGlobals(), w: w, config: writeFixtureConfig(t), logDir: t.TempDir(), stateDir: t.TempDir()}
 	c.g.stateDir = c.stateDir
+	// A cluster node that the fixture does not name, so that a rolling run
+	// never reaches "itself" unless a test says so.
+	c.g.runtime = &hostctx.Runtime{Mode: hostctx.InCluster, Label: "test-host", Node: "test-host"}
 	c.g.ssh = w.cmd
-	c.g.buildEnv = func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options) (*plan.Env, error) {
+	c.g.buildEnv = func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options, deps plan.EnvDeps) (*plan.Env, error) {
 		c.built = append(c.built, builtEnv{target, opts})
 		if c.refuse != nil {
 			return nil, c.refuse

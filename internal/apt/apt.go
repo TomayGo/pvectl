@@ -22,6 +22,8 @@ type Client struct {
 	log    *plog.Logger
 	dryRun bool
 	runner remote.Runner
+	// opts is how the hosts are reached; the zero value is a cluster node's.
+	opts remote.SSHOptions
 }
 
 func New(lg *plog.Logger, dryRun bool) *Client {
@@ -31,6 +33,12 @@ func New(lg *plog.Logger, dryRun bool) *Client {
 // NewWithRunner is New with the thing that runs ssh replaced. For tests.
 func NewWithRunner(lg *plog.Logger, dryRun bool, r remote.Runner) *Client {
 	return &Client{log: lg, dryRun: dryRun, runner: r}
+}
+
+// NewWithOptions is NewWithRunner for a host that is not a cluster node: it
+// names its own known_hosts file and key (see remote.SSHOptions).
+func NewWithOptions(lg *plog.Logger, dryRun bool, r remote.Runner, o remote.SSHOptions) *Client {
+	return &Client{log: lg, dryRun: dryRun, runner: r, opts: o}
 }
 
 // noninteractive keeps dpkg from ever stopping to ask. confold keeps the local
@@ -66,7 +74,7 @@ func (c *Client) run(ctx context.Context, h Host, script string) (stdout string,
 		}}
 	}
 	outW, errW := collect(&out), collect(&serr)
-	err = c.runner.Stream(ctx, outW, errW, "ssh", remote.SSHArgs(h, script)...)
+	err = c.runner.Stream(ctx, outW, errW, "ssh", remote.SSHArgsWith(h, c.opts, script)...)
 	outW.Flush()
 	errW.Flush()
 	var se *remote.StartError

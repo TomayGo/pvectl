@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/TomayGo/pvectl/internal/alert"
+	plog "github.com/TomayGo/pvectl/internal/log"
 	"github.com/TomayGo/pvectl/internal/plan"
 	"github.com/TomayGo/pvectl/internal/poll"
 	"github.com/TomayGo/pvectl/internal/state"
@@ -118,12 +119,20 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 	if err != nil {
 		return err
 	}
-	cfg, lg, err := g.setup()
+	cfg, lg, deps, err := g.setup(ctx, "")
 	if err != nil {
 		return err
 	}
 	defer lg.Close()
-	self := plan.Hostname()
+	rt := deps.Runtime
+	if handoffFrom != "" && !rt.CanHandOff() {
+		// A hand-off is a cluster node passing the run to a peer; the bastion
+		// is never on either end of one.
+		return fmt.Errorf("--handoff-from is a hand-off between cluster nodes and cannot be used on %s", rt.Label)
+	}
+	// who is recorded as running this, and which node (if any) this process
+	// is: off the cluster there is none, so the run never has to hand over.
+	label, self := rt.Label, rt.Node
 	g.opts.Rolling = true
 	kind := rollingReboot
 	if command == plan.CmdUpgrade {
@@ -131,18 +140,24 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 	}
 
 	order := cfg.RollingOrder()
-	dir := g.stateDir
+	store := deps.Store
 	saveProgress := func(p *state.Rolling) {
 		if g.opts.DryRun {
 			return
 		}
-		if err := p.Save(dir); err != nil {
+		if err := p.SaveIn(ctx, store); err != nil {
 			lg.Warnf("could not record progress: %v", err)
 		}
 	}
-	prog, err := state.LoadRolling(dir)
+	prog, err := state.LoadRollingIn(ctx, store)
 	if err != nil {
-		lg.Warnf("%v", err)
+		// An unreadable record is not an absent one: starting from the first
+		// node would redo nodes an earlier run already finished. Only
+		// --restart says that is wanted. (The guards below still apply.)
+		if !restart {
+			return fmt.Errorf("cannot tell whether a rolling run is in progress (reading rolling.json: %w); retry, or pass --restart to discard it and start from the first node", err)
+		}
+		lg.Warnf("ignoring unreadable rolling.json (--restart): %v", err)
 		prog = nil
 	}
 	if restart && prog != nil {
@@ -157,7 +172,7 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 		// The run was handed over precisely because it had progress; without
 		// it this would start over from the first node.
 		return fmt.Errorf("handed off from %s, but no rolling progress is recorded in %s; refusing to start over",
-			handoffFrom, dir)
+			handoffFrom, store.Where())
 	}
 	fresh := prog == nil
 	if prog == nil && command == plan.CmdUpgrade {
@@ -166,7 +181,7 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 		}
 	}
 	if prog == nil {
-		prog = &state.Rolling{Command: kind, Order: order, Holder: self, Started: time.Now(),
+		prog = &state.Rolling{Command: kind, Order: order, Holder: label, Started: time.Now(),
 			TalosVersion: g.opts.TalosVersion, TalosImage: g.opts.TalosImage}
 	} else {
 		lg.Plain("continuing an earlier %s started %s (done: %s)",
@@ -177,9 +192,64 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 		if err := g.adoptRecordedTalosTarget(prog); err != nil {
 			return err
 		}
+		if prog.Holder != "" && prog.Holder != label && handoffFrom == "" {
+			lg.Plain("this rolling run was started by %s; continuing it from %s", prog.Holder, label)
+		}
+	}
+	// Between two nodes nobody holds the lock, so the only thing that tells
+	// another pvectl's live rolling run from a dead one is its heartbeat. (A
+	// hand-off is the one deliberate overlap: the node passing the run on has
+	// stopped its heartbeat, and says --handoff-from.)
+	if handoffFrom == "" && !g.force {
+		if err := state.CheckRollingNotRunning(ctx, store, "", state.LockOptions{RunToken: g.runToken}); err != nil {
+			return err
+		}
 	}
 
 	remaining := prog.Remaining()
+	// A node whose run was interrupted must be finished (resume) or undone
+	// (abort) first. Starting over on it would discard what the first run did
+	// -- the drain, the ceph flags -- and redo it as if nothing had happened.
+	if !g.opts.DryRun {
+		if err := refuseOpenRun(ctx, store, remaining); err != nil {
+			return err
+		}
+	}
+
+	var gate *plan.Env
+	if rt.IsOffCluster() {
+		// A cluster-wide Env: the session check, the HA gate between nodes.
+		var glg *plog.Logger
+		gate, glg, err = g.newEnv(ctx, "")
+		if err != nil {
+			return err
+		}
+		defer glg.Close()
+		report := plan.CheckSessions(gate, remaining)
+		report.Print(gate)
+		if report.Failed() {
+			return fmt.Errorf("this session would be cut partway through the run (%s); run it inside tmux (`tmux new -A -s pvectl`), or pass --skip-check ssh-path",
+				strings.Join(report.Failures(), ", "))
+		}
+	}
+	// Before this run writes a heartbeat of its own, which would replace the
+	// one of a pvectl that is working on a node right now: the lock a
+	// single-node operation holds is exactly what the first node of this run
+	// would otherwise adopt.
+	if !g.opts.DryRun {
+		if err := g.refuseIfRunning(ctx, store); err != nil {
+			return err
+		}
+	}
+	beatEnv := gate
+	if beatEnv == nil {
+		beatEnv = &plan.Env{Self: label, Host: rt, Log: lg, Opts: g.opts, Store: store, StateDir: g.stateDir}
+	}
+	defer g.startBeat(ctx, beatEnv, command)()
+	if g.beat != nil {
+		g.beat.SetRolling(true)
+	}
+
 	lg.Plain("pvectl %s -- %s", version, rollingWhat(kind))
 	lg.Plain("order: %s", strings.Join(order, " -> "))
 	lg.Plain("remaining: %s", strings.Join(remaining, ", "))
@@ -188,10 +258,19 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 	}
 	lg.Plain("")
 
+	// Off the cluster the failback of what the last node's maintenance moved
+	// can still be going on when a run is picked up again.
+	if gate != nil && len(prog.Done) > 0 && len(remaining) > 0 && !g.opts.DryRun {
+		if err := g.waitQuiet(ctx, gate, prog.Done[len(prog.Done)-1]); err != nil {
+			return fmt.Errorf("%s not started: %w", rollingWhat(kind), err)
+		}
+	}
+
 	for _, node := range remaining {
 		if node == self {
+			g.stopBeat()
 			h := &handoffCtx{cfg: cfg, lg: lg, fs: cmd.Flags(), command: command, prog: prog, self: self,
-				opts: g.opts, stateDir: dir, run: g.ssh}
+				opts: g.opts, stateDir: store.Where(), run: g.ssh, store: store}
 			if noHandoff {
 				saveProgress(prog)
 				lg.Plain("")
@@ -203,7 +282,7 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 		}
 		lg.Plain("")
 		lg.Plain("================ %s ================", node)
-		if err := g.runNodeOp(ctx, node, command, true); err != nil {
+		if err := g.rollingNode(ctx, node, command); err != nil {
 			// Declining the first node's confirmation means this rolling run
 			// never began. Recording it would make the next invocation
 			// "continue" it -- with whatever Talos target this one had --
@@ -216,15 +295,80 @@ func (g *globals) runRolling(cmd *cobra.Command, command string) error {
 		}
 		prog.Done = append(prog.Done, node)
 		saveProgress(prog)
+		if g.beat != nil {
+			g.beat.SetRolling(true)
+		}
+		if gate != nil && !g.opts.DryRun {
+			if err := g.waitQuiet(ctx, gate, node); err != nil {
+				return fmt.Errorf("%s stopped after %s: %w", rollingWhat(kind), node, err)
+			}
+		}
 	}
 	if !g.opts.DryRun {
-		if err := state.RemoveRolling(dir); err != nil {
+		if err := state.RemoveRollingIn(ctx, store); err != nil {
 			lg.Warnf("could not clear rolling.json: %v", err)
 		}
 	}
 	lg.Plain("")
 	lg.Plain("%s complete: %s", rollingWhat(kind), strings.Join(prog.Done, ", "))
 	return nil
+}
+
+// rollingNode is the work of one node of a rolling run.
+func (g *globals) rollingNode(ctx context.Context, node, command string) error {
+	if g.nodeOp != nil {
+		return g.nodeOp(ctx, node, command, true)
+	}
+	return g.runNodeOp(ctx, node, command, true)
+}
+
+// waitQuiet holds a rolling run between nodes until HA has finished moving
+// things around after the node that was just done.
+func (g *globals) waitQuiet(ctx context.Context, gate *plan.Env, node string) error {
+	gate.Log.Plain("")
+	gate.Log.Plain("waiting for HA to settle after %s", node)
+	settle := g.settle
+	if settle == nil {
+		settle = func(ctx context.Context, gate *plan.Env, node string) error {
+			return plan.WaitHAQuiet(ctx, gate, node, g.opts.TimeoutMigrate)
+		}
+	}
+	if err := settle(ctx, gate, node); err != nil {
+		gate.Log.Plain("the progress so far is recorded; run the same command again to continue")
+		return err
+	}
+	return nil
+}
+
+// refuseOpenRun refuses to start a rolling run while state.json records a run
+// that was interrupted on one of the nodes the rolling run is about to do.
+func refuseOpenRun(ctx context.Context, store state.Store, remaining []string) error {
+	st, err := state.LoadStateIn(ctx, store)
+	if err != nil {
+		// A state.json that cannot be read may well record an open run; going
+		// on would have the first node overwrite it.
+		return fmt.Errorf("cannot tell whether an interrupted run is recorded (reading state.json: %w); "+
+			"fix that, or remove the file by hand if it is garbage, and run this again", err)
+	}
+	if st == nil || st.Finished {
+		return nil
+	}
+	for _, n := range remaining {
+		if n == st.Target {
+			return fmt.Errorf("an unfinished %s of %s is recorded in state.json: continue it with `pvectl resume`, "+
+				"or roll it back with `pvectl abort`, and then run this again", st.Command, st.Target)
+		}
+	}
+	return nil
+}
+
+// stopBeat stops the heartbeat early: a hand-off passes the run to a peer, and
+// the peer must not find this process's heartbeat telling it to wait.
+func (g *globals) stopBeat() {
+	if g.beat != nil {
+		g.beat.Stop()
+		g.beat = nil
+	}
 }
 
 // adoptRecordedTalosTarget makes a continued rolling upgrade use the release it
@@ -301,7 +445,15 @@ is nowhere to move anything to.`),
 }
 
 func (g *globals) runClusterShutdown(ctx context.Context) error {
-	e, lg, err := g.newEnv("")
+	// The first thing a cluster shutdown does is freeze Ceph, with `pause`:
+	// client I/O stops. The bastion's disk is on Ceph, so it would stall before
+	// it could shut anything else down, and no order of powering nodes off
+	// helps that.
+	if err := g.refuseOffCluster("shutdown cluster",
+		"it freezes Ceph (pause) before anything else, and this host runs on Ceph"); err != nil {
+		return err
+	}
+	e, lg, err := g.newEnv(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -332,7 +484,7 @@ func (g *globals) runClusterShutdown(ctx context.Context) error {
 
 	// The lock is taken and deliberately never released here: the cluster ends
 	// up off, and `pvectl start cluster` is what closes the window.
-	if _, _, err := lockCluster(e, "shutdown-cluster"); err != nil {
+	if _, _, err := g.lockCluster(ctx, e, "shutdown-cluster"); err != nil {
 		return err
 	}
 
@@ -475,7 +627,13 @@ the OSDs are back and the cluster can serve it.`),
 }
 
 func (g *globals) runClusterStart(ctx context.Context) error {
-	e, lg, err := g.newEnv("")
+	// After a full shutdown the bastion cannot be up until Ceph is back, and
+	// while the freeze is still on it cannot do I/O either.
+	if err := g.refuseOffCluster("start cluster",
+		"this host runs on Ceph and cannot be up while the cluster is down or frozen"); err != nil {
+		return err
+	}
+	e, lg, err := g.newEnv(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -488,7 +646,7 @@ func (g *globals) runClusterStart(ctx context.Context) error {
 	// Take the lock before touching anything. AcquireOrAdopt refuses a lock
 	// held for a single node, which is what stops `start cluster` from
 	// bulldozing a `shutdown node pve-2` window that is still open.
-	lk, adopted, err := lockCluster(e, "start-cluster")
+	lk, adopted, err := g.lockCluster(ctx, e, "start-cluster")
 	if err != nil {
 		return err
 	}
@@ -606,9 +764,9 @@ func waitOSDs(ctx context.Context, e *plan.Env) error {
 	return err
 }
 
-func lockCluster(e *plan.Env, command string) (*state.Lock, bool, error) {
+func (g *globals) lockCluster(ctx context.Context, e *plan.Env, command string) (*state.Lock, bool, error) {
 	if e.Opts.DryRun {
 		return &state.Lock{}, false, nil
 	}
-	return state.AcquireOrAdopt(e.StateDir, e.Self, "cluster", command)
+	return state.AcquireOrAdoptIn(ctx, e.Stor(), e.Self, "cluster", command, g.lockOptions(e))
 }

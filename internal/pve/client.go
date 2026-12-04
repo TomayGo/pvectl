@@ -48,6 +48,13 @@ type Client struct {
 	transport http.RoundTripper
 	// runner runs the local ha-manager (ha.go).
 	runner remote.Runner
+	// ha is what carries out HA node maintenance requests: the local
+	// ha-manager on a cluster node, ssh to another node off the cluster.
+	ha HAExecutor
+	// rootCA is the cluster CA pinned for the API connection.
+	rootCA string
+	// onCluster, when set, sees every cluster status that was read.
+	onCluster func(*ClusterStatus)
 }
 
 type Option func(*Client)
@@ -65,6 +72,18 @@ func WithTransport(rt http.RoundTripper) Option { return func(c *Client) { c.tra
 // WithRunner replaces what runs the local ha-manager. For tests.
 func WithRunner(r remote.Runner) Option { return func(c *Client) { c.runner = r } }
 
+// WithRootCA reads the cluster CA from path instead of RootCAPath. A host that
+// is not a cluster node has no /etc/pve to read it from.
+func WithRootCA(path string) Option { return func(c *Client) { c.rootCA = path } }
+
+// WithClusterStatusHook calls f with every cluster status the client reads, so
+// that something else can learn which nodes are up without asking again.
+func WithClusterStatusHook(f func(*ClusterStatus)) Option { return func(c *Client) { c.onCluster = f } }
+
+// WithHAExecutor replaces how HA node maintenance is requested. The default
+// runs the local ha-manager.
+func WithHAExecutor(x HAExecutor) Option { return func(c *Client) { c.ha = x } }
+
 // New builds a client. tokenFile holds a single line "USER@REALM!NAME=SECRET",
 // the exact string `pvesh create /access/users/.../token` prints.
 func New(endpoints []string, tokenFile string, lg *plog.Logger, opts ...Option) (*Client, error) {
@@ -78,13 +97,14 @@ func New(endpoints []string, tokenFile string, lg *plog.Logger, opts ...Option) 
 		tokenSec:  sec,
 		log:       lg,
 		runner:    remote.Exec{},
+		rootCA:    RootCAPath,
 	}
 	for _, o := range opts {
 		o(c)
 	}
 	rt := c.transport
 	if rt == nil {
-		if rt, err = caTransport(); err != nil {
+		if rt, err = caTransport(c.rootCA); err != nil {
 			return nil, err
 		}
 	}
@@ -93,23 +113,32 @@ func New(endpoints []string, tokenFile string, lg *plog.Logger, opts ...Option) 
 }
 
 // caTransport dials pveproxy and verifies it against the cluster CA.
-func caTransport() (http.RoundTripper, error) {
+func caTransport(path string) (http.RoundTripper, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if pem, err := os.ReadFile(RootCAPath); err == nil {
+	if pem, err := os.ReadFile(path); err == nil {
 		pool := x509.NewCertPool()
 		if pool.AppendCertsFromPEM(pem) {
 			tlsCfg.RootCAs = pool
 		} else {
-			return nil, fmt.Errorf("%s contains no usable certificate", RootCAPath)
+			return nil, fmt.Errorf("%s contains no usable certificate", path)
 		}
 	} else {
-		return nil, fmt.Errorf("read cluster CA %s: %w", RootCAPath, err)
+		return nil, fmt.Errorf("read cluster CA %s: %w%s", path, err, caHint(path))
 	}
 	return &http.Transport{
 		TLSClientConfig:     tlsCfg,
 		DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 		MaxIdleConnsPerHost: 4,
 	}, nil
+}
+
+// caHint says how to get the CA when it is not at its cluster path: there it
+// is pmxcfs's own, elsewhere somebody copied it and can copy it again.
+func caHint(path string) string {
+	if path == RootCAPath {
+		return ""
+	}
+	return " (copy it from " + RootCAPath + " on a node: ansible-playbook playbooks/bastion.yml --tags pvectl)"
 }
 
 func readToken(path string) (id, secret string, err error) {
@@ -169,6 +198,37 @@ func (e *apiError) Error() string {
 func IsNotFound(err error) bool {
 	var ae *apiError
 	return errors.As(err, &ae) && ae.Status == http.StatusNotFound
+}
+
+// IsTransient reports whether err looks like a passing failure of the link or
+// of pveproxy -- a refused or reset connection, a timeout, a 5xx the proxy
+// gives while a node is busy -- as opposed to one that will not go away by
+// itself: a rejected token, a missing permission, no quorum, a certificate that
+// does not verify.
+//
+// It only looks at the error. A cancelled context is not transient, but the
+// caller has to check that itself, since a client timeout and a cancellation
+// are both "context deadline exceeded" to the standard library.
+func IsTransient(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return retryableStatus(ae.Status)
+	}
+	var (
+		cv  *tls.CertificateVerificationError
+		ua  x509.UnknownAuthorityError
+		hn  x509.HostnameError
+		ci  x509.CertificateInvalidError
+		sys x509.SystemRootsError
+	)
+	if errors.As(err, &cv) || errors.As(err, &ua) || errors.As(err, &hn) || errors.As(err, &ci) || errors.As(err, &sys) {
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
 }
 
 // retryableStatus covers the codes pveproxy returns when it cannot reach the

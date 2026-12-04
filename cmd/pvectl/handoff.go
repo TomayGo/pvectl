@@ -31,11 +31,14 @@ import (
 
 // handoffSkip are the flags not forwarded to the peer: the hand-off adds its
 // own --yes and --handoff-from, the Talos target is recorded in rolling.json
-// and inherited from there, and --restart would throw away the very progress
-// the peer is meant to continue.
+// and inherited from there, --restart would throw away the very progress
+// the peer is meant to continue, --force would switch off the peer's own
+// look at other pvectl runs (the hand-off passes with --handoff-from alone),
+// and --offcluster-config would make the peer behave as an off-cluster host.
 var handoffSkip = map[string]bool{
 	"restart": true, "yes": true, "dry-run": true, "no-handoff": true, "handoff-from": true,
 	"talos-version": true, "talos-image": true,
+	"force": true, "offcluster-config": true,
 }
 
 // forwardedFlags re-renders every flag the operator set (global ones included:
@@ -104,6 +107,15 @@ type handoffCtx struct {
 	stateDir string
 	// run is what executes ssh.
 	run remote.Runner
+	// store is where rolling.json lives; nil means the directory stateDir.
+	store state.Store
+}
+
+func (h *handoffCtx) st() state.Store {
+	if h.store != nil {
+		return h.store
+	}
+	return state.LocalStore{Dir: h.stateDir}
 }
 
 func (h *handoffCtx) host(node string) remote.Host {
@@ -150,7 +162,7 @@ func (h *handoffCtx) handOff(ctx context.Context) error {
 	}
 	if !h.opts.DryRun {
 		// Warn-only elsewhere; here the peer depends on it.
-		if err := h.prog.Save(h.stateDir); err != nil {
+		if err := h.prog.SaveIn(ctx, h.st()); err != nil {
 			return fmt.Errorf("record progress before hand-off: %w", err)
 		}
 	}

@@ -16,9 +16,11 @@ import (
 	"github.com/TomayGo/pvectl/internal/alert"
 	"github.com/TomayGo/pvectl/internal/apt"
 	"github.com/TomayGo/pvectl/internal/config"
+	"github.com/TomayGo/pvectl/internal/hostctx"
 	"github.com/TomayGo/pvectl/internal/k8s"
 	plog "github.com/TomayGo/pvectl/internal/log"
 	"github.com/TomayGo/pvectl/internal/pve"
+	"github.com/TomayGo/pvectl/internal/remote"
 	"github.com/TomayGo/pvectl/internal/state"
 	"github.com/TomayGo/pvectl/internal/talos"
 )
@@ -70,15 +72,22 @@ type Env struct {
 	Cfg    *config.Config
 	Target string
 	Node   config.Node
-	Self   string
-	Log    *plog.Logger
-	Opts   Options
-	State  *state.State
-	PVE    *pve.Client
-	K8s    *k8s.Client
-	Talos  *talos.Client
-	Alert  *alert.Client
-	Apt    *apt.Client
+	// Self is the name this run goes by in locks, banners and notifications:
+	// the node's own name in a cluster, the bastion's configured name off it.
+	// It is a label only. Which node dies when its power is cut is HostNode,
+	// and whether a rolling run may hand itself on is Host.CanHandOff.
+	Self string
+	// Host is where pvectl runs. nil means a cluster node named Self, which is
+	// what every Env was before there was an off-cluster mode.
+	Host  *hostctx.Runtime
+	Log   *plog.Logger
+	Opts  Options
+	State *state.State
+	PVE   *pve.Client
+	K8s   *k8s.Client
+	Talos *talos.Client
+	Alert *alert.Client
+	Apt   *apt.Client
 	// PVEAll keeps the unfiltered client, for the few calls that must be able
 	// to reach the target itself (reading its guest list before it goes down).
 	PVEAll *pve.Client
@@ -93,9 +102,21 @@ type Env struct {
 	// invocation opened. Backing out of this run must not drop it: the node it
 	// protects is still off.
 	Adopted bool
-	// StateDir is where the lock and run state live. Overridable so the checks
-	// that read them can be tested without touching /etc/pve.
+	// StateDir is where the lock and run state live on a cluster node.
+	// Overridable so the checks that read them can be tested without touching
+	// /etc/pve. Store, when set, takes its place.
 	StateDir string
+	// Store is where the lock, run state and rolling progress live; nil means
+	// the directory StateDir on this machine.
+	Store state.Store
+	// Pool is the set of cluster nodes ssh can reach, off the cluster.
+	Pool *remote.Pool
+	// Version is this pvectl's version string.
+	Version string
+	// Getenv reads the environment; nil means os.Getenv. For tests.
+	Getenv func(string) string
+	// Interactive reports whether stdin is a terminal; nil looks at os.Stdin.
+	Interactive func() bool
 
 	// Several preflight checks read the same two documents. Memoising them for
 	// the duration of one preflight halves its round-trips -- and its exposure
@@ -103,6 +124,51 @@ type Env struct {
 	// degraded and preflight is being run.
 	cachedCluster *pve.ClusterStatus
 	cachedCeph    *pve.CephStatus
+	cachedSync    *syncRead
+}
+
+// runtime is Host, or the cluster node Self that a nil Host stands for.
+func (e *Env) runtime() *hostctx.Runtime {
+	if e.Host != nil {
+		return e.Host
+	}
+	return &hostctx.Runtime{Mode: hostctx.InCluster, Label: e.Self, Node: e.Self}
+}
+
+// OffCluster reports whether pvectl runs on a host that is not a cluster node.
+func (e *Env) OffCluster() bool { return e.runtime().IsOffCluster() }
+
+// CanHandOff reports whether a rolling run may hand itself to a peer.
+func (e *Env) CanHandOff() bool { return e.runtime().CanHandOff() }
+
+// HostNode is the node whose power-off would end this run: the node itself in
+// a cluster, and wherever this host's own VM is right now off it. The API is
+// asked each time, because HA moves the VM during a run.
+func (e *Env) HostNode(ctx context.Context) (string, error) {
+	return e.runtime().HostNode(ctx, e.PVE)
+}
+
+// Stor is the Store the run's state lives in.
+func (e *Env) Stor() state.Store {
+	if e.Store != nil {
+		return e.Store
+	}
+	return state.LocalStore{Dir: e.StateDir}
+}
+
+func (e *Env) getenv(k string) string {
+	if e.Getenv != nil {
+		return e.Getenv(k)
+	}
+	return os.Getenv(k)
+}
+
+func (e *Env) interactive() bool {
+	if e.Interactive != nil {
+		return e.Interactive()
+	}
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // invalidate drops the memoised reads. Called at the start of each preflight so
@@ -110,6 +176,7 @@ type Env struct {
 func (e *Env) invalidate() {
 	e.cachedCluster = nil
 	e.cachedCeph = nil
+	e.cachedSync = nil
 }
 
 func (e *Env) clusterStatus(ctx context.Context) (*pve.ClusterStatus, error) {
@@ -156,12 +223,32 @@ func (e *Env) ReleaseLock() error {
 	return nil
 }
 
+// EnvDeps is what NewEnv needs to know about where it runs.
+type EnvDeps struct {
+	// Runtime is where pvectl runs; nil means a cluster node named by
+	// /etc/pve/local.
+	Runtime *hostctx.Runtime
+	// Store holds the lock and run state; nil means /etc/pve/pvectl here.
+	Store state.Store
+	// Pool is the cluster nodes ssh reaches, for an off-cluster host.
+	Pool *remote.Pool
+	// Version is this pvectl's version.
+	Version string
+}
+
 // NewEnv wires up every client. target may be "" for cluster-wide commands,
 // in which case no endpoint is excluded.
-func NewEnv(cfg *config.Config, target string, lg *plog.Logger, opts Options) (*Env, error) {
-	e := &Env{Cfg: cfg, Target: target, Log: lg, Opts: opts, StateDir: state.Dir}
-	host, _ := os.Hostname()
-	e.Self = host
+func NewEnv(cfg *config.Config, target string, lg *plog.Logger, opts Options, d EnvDeps) (*Env, error) {
+	rt := d.Runtime
+	if rt == nil {
+		node := hostctx.NodeName()
+		rt = &hostctx.Runtime{Mode: hostctx.InCluster, Label: node, Node: node}
+	}
+	e := &Env{Cfg: cfg, Target: target, Log: lg, Opts: opts, StateDir: state.Dir,
+		Self: rt.Label, Host: rt, Store: d.Store, Pool: d.Pool, Version: d.Version}
+	if d.Store != nil {
+		e.StateDir = d.Store.Where()
+	}
 
 	if target != "" {
 		n, err := cfg.Node(target)
@@ -171,7 +258,27 @@ func NewEnv(cfg *config.Config, target string, lg *plog.Logger, opts Options) (*
 		e.Node = n
 	}
 
-	cl, err := pve.New(cfg.Cluster.Endpoints, cfg.SecretPath("token"), lg, pve.WithDryRun(opts.DryRun))
+	pveOpts := []pve.Option{pve.WithDryRun(opts.DryRun)}
+	aptOpts := remote.DefaultSSHOptions()
+	var aptRunner remote.Runner = remote.Exec{}
+	if rt.IsOffCluster() {
+		if d.Pool == nil || rt.Off == nil {
+			return nil, fmt.Errorf("internal error: an off-cluster run needs its settings and a pool of nodes")
+		}
+		// Nothing is written to, or run on, the node being worked on: it is
+		// about to go away, or is already gone.
+		d.Pool.SetExclude(target)
+		pveOpts = append(pveOpts,
+			pve.WithRootCA(rt.Off.PVECA),
+			pve.WithHAExecutor(&pve.SSHHA{Pool: d.Pool, Nodes: cfg.NodeNames(), Log: lg}),
+			// Every cluster status read tells the pool which nodes are worth
+			// trying next.
+			pve.WithClusterStatusHook(func(st *pve.ClusterStatus) { d.Pool.MarkOnline(st.Online) }))
+		aptOpts = rt.Off.SSHOptions()
+		aptRunner = d.Pool.Runner
+	}
+
+	cl, err := pve.New(cfg.Cluster.Endpoints, cfg.SecretPath("token"), lg, pveOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +297,7 @@ func NewEnv(cfg *config.Config, target string, lg *plog.Logger, opts Options) (*
 	kc := k8s.New(cfg.SecretPath("kubeconfig"), lg, opts.DryRun)
 	e.K8s = kc
 	e.Talos = talos.New(cfg.SecretPath("talosconfig"), lg, opts.DryRun)
-	e.Apt = apt.New(lg, opts.DryRun)
+	e.Apt = apt.NewWithOptions(lg, opts.DryRun, aptRunner, aptOpts)
 	e.Alert = alert.New(kc,
 		alert.Endpoint{Namespace: cfg.Cluster.Alertmanager.Namespace, Service: cfg.Cluster.Alertmanager.Service, Port: cfg.Cluster.Alertmanager.Port},
 		alert.Endpoint{Namespace: cfg.Cluster.DiscordBridge.Namespace, Service: cfg.Cluster.DiscordBridge.Service, Port: cfg.Cluster.DiscordBridge.Port},

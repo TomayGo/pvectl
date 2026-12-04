@@ -37,6 +37,7 @@ func TestArgsPinPVEHostKey(t *testing.T) {
 
 // Quote must survive a real shell unchanged, whatever the argument holds.
 func TestQuoteRoundTrips(t *testing.T) {
+	needSh(t)
 	args := []string{"--timeout-up=15m0s", "it's", "a b", "$HOME", "", `"x"`, "--skip-check=ceph-health"}
 	out, err := exec.Command("sh", "-c", `printf '%s\n' `+Quote(args...)).Output()
 	if err != nil {
@@ -54,8 +55,36 @@ func TestQuoteRoundTrips(t *testing.T) {
 	}
 }
 
+// needSh skips a test that uses `sh` as a stand-in for ssh on a machine that
+// has none (a Windows shell outside Git Bash). The tests of what happens when a
+// command cannot be started at all do not need it, and always run.
+func needSh(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+}
+
+// A command that cannot be started at all is told apart from one that ran and
+// failed -- the pool decides what to retry by it. No shell is needed.
+func TestExecStartErrorsNeedNoShell(t *testing.T) {
+	ctx := context.Background()
+	var se *StartError
+	var stdout, stderr bytes.Buffer
+	if err := (Exec{}).Stream(ctx, &stdout, &stderr, "/nonexistent/pvectl-test-binary"); !errors.As(err, &se) {
+		t.Errorf("Stream of a missing binary: %v (%T), want a *StartError", err, err)
+	}
+	if _, _, err := (Exec{}).RunInput(ctx, nil, "/nonexistent/pvectl-test-binary"); !errors.As(err, &se) {
+		t.Errorf("RunInput of a missing binary: %v (%T), want a *StartError", err, err)
+	}
+	if _, err := (Exec{}).Run(ctx, "/nonexistent/pvectl-test-binary"); !errors.As(err, &se) {
+		t.Errorf("Run of a missing binary: %v (%T), want a *StartError", err, err)
+	}
+}
+
 // Exec is the one place a process is really started. `sh` stands in for ssh.
 func TestExecRunAndStream(t *testing.T) {
+	needSh(t)
 	ctx := context.Background()
 	out, err := Exec{}.Run(ctx, "sh", "-c", "echo out; echo err >&2; exit 3")
 	var ee *exec.ExitError
@@ -121,5 +150,45 @@ func TestLineWriterSplitsLikeScanLines(t *testing.T) {
 	w.Flush()
 	if !reflect.DeepEqual(got, viaScanner) {
 		t.Errorf("LineWriter %q, bufio.Scanner %q", got, viaScanner)
+	}
+}
+
+// Run and RunInput, like Stream, tell a command that never started from one
+// that ran and failed -- the pool decides what to retry by it.
+func TestExecRunInputAndStartErrors(t *testing.T) {
+	needSh(t)
+	ctx := context.Background()
+	out, errb, err := Exec{}.RunInput(ctx, []byte("hello\n"), "sh", "-c", "cat; echo oops >&2; exit 4")
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 4 {
+		t.Errorf("error %v, want exit status 4", err)
+	}
+	if string(out) != "hello\n" || string(errb) != "oops\n" {
+		t.Errorf("stdout %q stderr %q must be kept apart", out, errb)
+	}
+	var se *StartError
+	if _, _, err := (Exec{}).RunInput(ctx, nil, "/nonexistent/pvectl-test-binary"); !errors.As(err, &se) {
+		t.Errorf("RunInput of a missing binary: %v (%T), want a *StartError", err, err)
+	}
+	if _, err := (Exec{}).Run(ctx, "/nonexistent/pvectl-test-binary"); !errors.As(err, &se) {
+		t.Errorf("Run of a missing binary: %v (%T), want a *StartError", err, err)
+	}
+	// A command that ran and failed is not a StartError.
+	if _, err := (Exec{}).Run(ctx, "sh", "-c", "exit 1"); errors.As(err, &se) {
+		t.Errorf("a failed command is not a StartError: %v", err)
+	}
+}
+
+// Whether or not children get a process group of their own, they run the same.
+func TestExecOwnProcessGroupStillRuns(t *testing.T) {
+	needSh(t)
+	x := Exec{OwnProcessGroup: true}
+	out, err := x.Run(context.Background(), "sh", "-c", "echo grouped")
+	if err != nil || string(out) != "grouped\n" {
+		t.Errorf("out %q err %v", out, err)
+	}
+	o, _, err := x.RunInput(context.Background(), []byte("in"), "sh", "-c", "cat")
+	if err != nil || string(o) != "in" {
+		t.Errorf("RunInput out %q err %v", o, err)
 	}
 }

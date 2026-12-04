@@ -278,14 +278,25 @@ func evacuateHA(ctx context.Context, e *Env) error {
 		if len(active) > 0 {
 			e.Log.Infof("HA will move %s where its rules allow", strings.Join(sids(active), ", "))
 		}
-		if err := e.PVE.SetHANodeMaintenance(ctx, e.Target, true); err != nil {
-			return err
+		setErr := e.PVE.SetHANodeMaintenance(ctx, e.Target, true)
+		// A definite failure means no request was made, so there is nothing to
+		// own. But a request whose fate is unknown (over ssh) may well be in
+		// the CRM's queue: it is claimed all the same, so that `resume` picks
+		// the wait up and `abort` sends the disable. Ending maintenance on a
+		// node that is not in it is a no-op for the CRM, so a claim on a
+		// request that never arrived costs nothing.
+		ambiguous := errors.Is(setErr, pve.ErrAmbiguous)
+		if setErr != nil && !ambiguous {
+			return setErr
 		}
 		// Persist ownership before waiting: if this run dies now, abort and
 		// restore still know the maintenance is theirs to end.
 		e.State.SetData(haStep, haOwnedKey, true)
 		if err := e.State.Save(); err != nil {
 			e.Log.Warnf("could not persist HA maintenance ownership: %v", err)
+		}
+		if ambiguous {
+			return fmt.Errorf("%w -- the request may still reach the CRM; `pvectl resume` keeps waiting for it, `pvectl abort` ends the maintenance", setErr)
 		}
 	}
 	moved := toStrings(dataOf(e, haStep, "migrated"))
@@ -316,11 +327,14 @@ func waitHAEvacuated(ctx context.Context, e *Env, timeout time.Duration, moved [
 	wait.BeforeSleep = func() {
 		e.Log.Debugf("waiting for HA: %s is %q, %d active resource(s) left", e.Target, state, len(left))
 	}
+	tol := &transient{e: e, what: "waiting for HA to move the resources off " + e.Target}
 	err := wait.Until(ctx, func() (bool, error) {
-		var err error
-		if ms, err = e.PVE.HAManagerStatus(ctx); err != nil {
-			return false, err
+		fresh, err := e.PVE.HAManagerStatus(ctx)
+		if err != nil {
+			return false, tol.failed(ctx, err)
 		}
+		tol.ok()
+		ms = fresh
 		left = ms.ActiveServicesOn(e.Target)
 		state = ms.NodeState(e.Target)
 		if state != "maintenance" || len(left) > 0 {
@@ -352,7 +366,7 @@ func waitHAEvacuated(ctx context.Context, e *Env, timeout time.Duration, moved [
 	return fmt.Errorf("after %s %s is in HA state %q (maintenance requested: %v), active resources still on it: %s"+
 		" -- a strict node-affinity rule with no other available node keeps a resource in place (see the ha-affinity preflight check);"+
 		" `pvectl resume` keeps waiting, `pvectl abort` ends the maintenance",
-		timeout, e.Target, state, ms.MaintenanceRequested(e.Target), detail)
+		timeout, e.Target, state, ms != nil && ms.MaintenanceRequested(e.Target), detail)
 }
 
 // leaveHAMaintenance ends the node's HA maintenance if this window started it,
@@ -367,11 +381,13 @@ func leaveHAMaintenance(ctx context.Context, e *Env) error {
 		return err
 	}
 	if !e.Opts.DryRun {
+		tol := &transient{e: e, what: "waiting for the CRM to end maintenance on " + e.Target}
 		err := poll.Within(5*time.Second, haAckTimeout).Until(ctx, func() (bool, error) {
 			ms, err := e.PVE.HAManagerStatus(ctx)
 			if err != nil {
-				return false, err
+				return false, tol.failed(ctx, err)
 			}
+			tol.ok()
 			if ms.MaintenanceRequested(e.Target) {
 				return false, nil
 			}
@@ -452,6 +468,11 @@ func stepTalosStop() Step {
 			return false, "", nil
 		},
 		Do: func(ctx context.Context, e *Env) error {
+			// Stopping Talos is the first thing that cannot simply be taken
+			// back, and a host still on the target means HA never moved it.
+			if err := e.ensureNotOnTarget(ctx, "stop the Talos VM on"); err != nil {
+				return err
+			}
 			if err := e.Talos.Shutdown(ctx, e.Node.Talos.IP); err != nil {
 				return err
 			}
@@ -482,7 +503,12 @@ func stepGuestStop() Step {
 			}
 			return false, "", nil
 		},
-		Do: func(ctx context.Context, e *Env) error { return stopGuests(ctx, e) },
+		Do: func(ctx context.Context, e *Env) error {
+			if err := e.ensureNotOnTarget(ctx, "stop the guests on"); err != nil {
+				return err
+			}
+			return stopGuests(ctx, e)
+		},
 		Undo: func(ctx context.Context, e *Env) error {
 			return startGuests(ctx, e, toInts(dataOf(e, guestStopStep, "stopped")))
 		},
@@ -561,6 +587,9 @@ func stepHostPower(command string) Step {
 		Desc:         desc,
 		Irreversible: true,
 		Do: func(ctx context.Context, e *Env) error {
+			if err := e.ensureNotOnTarget(ctx, command); err != nil {
+				return err
+			}
 			// Record uptime first: if the host reboots faster than wait-down
 			// polls, a lower uptime afterwards is the only remaining proof
 			// that it actually went down.

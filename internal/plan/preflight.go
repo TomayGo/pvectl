@@ -6,7 +6,9 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/TomayGo/pvectl/internal/config"
 	"github.com/TomayGo/pvectl/internal/pve"
 	"github.com/TomayGo/pvectl/internal/state"
 )
@@ -83,6 +85,10 @@ var CheckNames = []string{
 	// upgrade only
 	aptPlanCheck,
 	talosTargetCheck,
+	// off-cluster only
+	peerVersionCheck,
+	caSyncCheck,
+	hostkeysSyncCheck,
 }
 
 func ValidCheckName(n string) bool {
@@ -127,8 +133,15 @@ func Preflight(ctx context.Context, e *Env, forShutdown bool) *Report {
 	run(clusterLockCheck, func() { checkLock(e, r) })
 	run(quorumCheck, func() { checkQuorum(ctx, e, r) })
 	run(nodesOnlineCheck, func() { checkNodesOnline(ctx, e, r) })
+	if e.OffCluster() {
+		// Warnings only: they say the bastion's copies have drifted from the
+		// cluster's, which is worth knowing and never worth refusing for.
+		run(peerVersionCheck, func() { checkPeerVersion(ctx, e, r) })
+		run(caSyncCheck, func() { checkCASync(ctx, e, r) })
+		run(hostkeysSyncCheck, func() { checkHostKeysSync(ctx, e, r) })
+	}
 	if forShutdown {
-		run(selfHostCheck, func() { checkSelfHost(e, r) })
+		run(selfHostCheck, func() { checkSelfHost(ctx, e, r) })
 	}
 	run(cephHealthCheck, func() { checkCephHealth(ctx, e, r) })
 	run(cephPGsCheck, func() { checkCephPGs(ctx, e, r) })
@@ -160,8 +173,14 @@ func Preflight(ctx context.Context, e *Env, forShutdown bool) *Report {
 // for a different node before this check ever runs, so a lock we are holding
 // here is necessarily for the node we are working on.
 func checkLock(e *Env, r *Report) {
-	held, err := state.Peek(e.StateDir)
+	ctx := context.Background()
+	held, _, err := state.PeekRawIn(ctx, e.Stor())
 	if err != nil {
+		if fi, serr := e.Stor().Stat(ctx, "maintenance.lock"); serr == nil && fi.Exists {
+			r.add(clusterLockCheck, Fail, "cannot read the cluster lock: %v (%d bytes, written %s ago; `pvectl doctor --fix` removes a lock like this)",
+				err, fi.Size, time.Since(fi.ModTime).Round(time.Second))
+			return
+		}
 		r.add(clusterLockCheck, Fail, "cannot read the cluster lock: %v", err)
 		return
 	}
@@ -177,7 +196,17 @@ func checkLock(e *Env, r *Report) {
 		r.add(clusterLockCheck, Pass, "held by this run (%s %s)", held.Command, held.Target)
 		return
 	}
-	r.add(clusterLockCheck, Fail, "held: %s", held)
+	r.add(clusterLockCheck, Fail, "held: %s%s", held, heartbeatNote(ctx, e))
+}
+
+// heartbeatNote says, for a lock someone else holds, whether that someone is
+// demonstrably still running.
+func heartbeatNote(ctx context.Context, e *Env) string {
+	hb, err := state.ReadHeartbeat(ctx, e.Stor())
+	if err != nil || hb == nil {
+		return ""
+	}
+	return "; last sign of life: " + hb.String()
 }
 
 func checkQuorum(ctx context.Context, e *Env, r *Report) {
@@ -222,13 +251,77 @@ func checkNodesOnline(ctx context.Context, e *Env, r *Report) {
 
 // checkSelfHost refuses to drive a node's shutdown from that same node: the
 // process would die at host-poweroff, before the restore steps ever run.
-func checkSelfHost(e *Env, r *Report) {
+//
+// Off the cluster the question is about the VM pvectl runs in. It is on some
+// node right now, and if that is the target, HA has to move it first. That is
+// fine -- HA migrates a VM that can be migrated, which is what a warning here
+// says -- and not fine for one that cannot (a local disk, a passthrough
+// device), or that HA does not manage, or that has nowhere else to go.
+func checkSelfHost(ctx context.Context, e *Env, r *Report) {
+	if e.OffCluster() {
+		checkSelfHostOffCluster(ctx, e, r)
+		return
+	}
 	if e.Self == e.Target {
 		r.add(selfHostCheck, Fail, "pvectl is running on %s, the node it would stop; run it from %s instead",
 			e.Target, strings.Join(e.OtherNodes(), " or "))
 		return
 	}
 	r.add(selfHostCheck, Pass, "running on %s, target is %s", e.Self, e.Target)
+}
+
+func checkSelfHostOffCluster(ctx context.Context, e *Env, r *Report) {
+	rt := e.runtime()
+	node, err := e.HostNode(ctx)
+	if err != nil {
+		// Unable to tell is the unsafe answer: it might be the target.
+		r.add(selfHostCheck, Fail, "%v", err)
+		return
+	}
+	if node != e.Target {
+		r.add(selfHostCheck, Pass, "%s (vm:%d) is on %s, target is %s", e.Self, rt.VMID, node, e.Target)
+		return
+	}
+	sid := fmt.Sprintf("vm:%d", rt.VMID)
+	var why []string
+	ms, err := e.PVEAll.HAManagerStatus(ctx)
+	switch {
+	case err != nil:
+		why = append(why, fmt.Sprintf("cannot read HA status: %v", err))
+	default:
+		if svc, ok := ms.Manager.ServiceStatus[sid]; !ok {
+			why = append(why, sid+" is not under HA management, so nothing would move it")
+		} else if svc.State != "started" {
+			why = append(why, fmt.Sprintf("%s is %q in HA, not started", sid, svc.State))
+		}
+	}
+	if mp, err := e.PVEAll.MigratePreconditions(ctx, node, rt.VMID); err != nil {
+		why = append(why, fmt.Sprintf("cannot check whether %s can be live-migrated: %v", sid, err))
+	} else if b := mp.Blockers(); len(b) > 0 {
+		why = append(why, fmt.Sprintf("%s cannot be live-migrated: %s", sid, strings.Join(b, ", ")))
+	}
+	if rules, err := e.PVEAll.HANodeAffinityRules(ctx); err != nil {
+		why = append(why, fmt.Sprintf("cannot read HA rules: %v", err))
+	} else if cs, err := e.clusterStatus(ctx); err != nil {
+		why = append(why, fmt.Sprintf("cannot read cluster status: %v", err))
+	} else {
+		var avail []string
+		for _, n := range cs.Online {
+			if n != e.Target && (ms == nil || ms.NodeState(n) != "maintenance") {
+				avail = append(avail, n)
+			}
+		}
+		if pl := pve.PlaceHA(rules, sid, e.Cfg.NodeNames(), avail); len(pl.Allowed) == 0 {
+			why = append(why, fmt.Sprintf("HA rules leave %s no node to go to while %s is in maintenance", sid, e.Target))
+		}
+	}
+	if len(why) > 0 {
+		r.add(selfHostCheck, Fail, "%s (vm:%d) is running on %s, the node it would stop, and HA cannot be trusted to move it: %s",
+			e.Self, rt.VMID, e.Target, strings.Join(why, "; "))
+		return
+	}
+	r.add(selfHostCheck, Warn, "%s (vm:%d) is running on %s; HA will live-migrate it off when %s enters maintenance (pvectl waits for that)",
+		e.Self, rt.VMID, e.Target, e.Target)
 }
 
 func checkCephHealth(ctx context.Context, e *Env, r *Report) {
@@ -628,6 +721,11 @@ func hasPassthrough(cfg map[string]any) bool {
 // driving it: the session originating on the node itself, or arriving over the
 // Wi-Fi that the node's AP guest provides.
 func checkSSHPath(e *Env, r *Report) {
+	if e.OffCluster() {
+		st, detail := sshPathOffCluster(e, e.Target, e.Node)
+		r.add(sshPathCheck, st, "%s", detail)
+		return
+	}
 	var netGuests []string
 	for _, g := range e.Node.StopGuests {
 		if g.ProvidesNetwork {
@@ -663,13 +761,91 @@ func checkSSHPath(e *Env, r *Report) {
 }
 
 // sshClientIP returns the client address of the current SSH session, if any.
-func sshClientIP() string {
-	for _, v := range []string{os.Getenv("SSH_CONNECTION"), os.Getenv("SSH_CLIENT")} {
+func sshClientIP() string { return clientIP(os.Getenv) }
+
+func clientIP(getenv func(string) string) string {
+	for _, v := range []string{getenv("SSH_CONNECTION"), getenv("SSH_CLIENT")} {
 		if f := strings.Fields(v); len(f) > 0 {
 			return f[0]
 		}
 	}
 	return ""
+}
+
+// sshPathOffCluster judges whether the operator's connection to the bastion
+// survives what stopping node does. The bastion itself is on the wired LAN and
+// is not cut by the AP guest going down; the operator's terminal may well be,
+// if it is on Wi-Fi. What lets a run outlive its terminal is not being tied to
+// it: a tmux or screen session, or a systemd unit. Whether the connection is
+// wired cannot be told from its address (Wi-Fi and cable share a subnet), so
+// the only claim made is about what is certain.
+func sshPathOffCluster(e *Env, name string, node config.Node) (Status, string) {
+	var netGuests []string
+	for _, g := range node.StopGuests {
+		if g.ProvidesNetwork {
+			netGuests = append(netGuests, fmt.Sprintf("%d", g.ID))
+		}
+	}
+	// TMUX first: inside a tmux pane SSH_CONNECTION is whatever it was when the
+	// tmux server was started, which says nothing about this terminal.
+	switch {
+	case e.getenv("TMUX") != "":
+		return Pass, "running inside tmux: the run goes on if the operator's connection drops"
+	case e.getenv("STY") != "":
+		return Pass, "running inside screen (" + e.getenv("STY") + "): the run goes on if the operator's connection drops"
+	case e.getenv("INVOCATION_ID") != "":
+		return Pass, "running as a systemd unit: the run goes on if the operator's connection drops"
+	}
+	from := clientIP(e.getenv)
+	if from == "" && e.interactive() {
+		return Pass, "run from the console, not over SSH"
+	}
+	off := e.runtime().Off
+	if len(netGuests) > 0 {
+		if from != "" && off != nil && off.Session.Trusts(from) {
+			return Warn, fmt.Sprintf("%s hosts guest %s which carries the LAN; this session comes from %s, registered as wired, but if it drops the run stops at the next node's confirmation. Use `tmux new -A -s pvectl`",
+				name, strings.Join(netGuests, ", "), from)
+		}
+		from := orStr(from, "an unknown source")
+		msg := fmt.Sprintf("%s hosts guest %s which carries the LAN, and this session comes from %s: over Wi-Fi it is cut when that guest stops. Run inside `tmux new -A -s pvectl`",
+			name, strings.Join(netGuests, ", "), from)
+		if off != nil && !off.Session.RequireDetached() {
+			return Warn, msg + " (downgraded: session.require_detached_for_network_guests is false)"
+		}
+		return Fail, msg
+	}
+	return Warn, "if this SSH session drops, the run stops at the next node's confirmation (nothing is started half-way). `tmux new -A -s pvectl` avoids that"
+}
+
+func orStr(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+// CheckSessions judges the session for every node in nodes (off the cluster
+// only), so that a rolling run learns at the start, not after two nodes, that
+// the third would cut its own connection.
+func CheckSessions(e *Env, nodes []string) *Report {
+	r := &Report{}
+	if !e.OffCluster() {
+		return r
+	}
+	if e.skipped(sshPathCheck) {
+		r.add(sshPathCheck, Skipped, "skipped by --skip-check")
+		return r
+	}
+	for _, n := range nodes {
+		node, err := e.Cfg.Node(n)
+		if err != nil {
+			r.add(sshPathCheck, Fail, "%v", err)
+			continue
+		}
+		st, detail := sshPathOffCluster(e, n, node)
+		r.add(sshPathCheck, st, "%s: %s", n, detail)
+	}
+	return r
 }
 
 func humanBytes(b int64) string {

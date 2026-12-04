@@ -1,9 +1,10 @@
 package plan
 
 import (
+	"context"
 	"fmt"
-	"os"
 
+	"github.com/TomayGo/pvectl/internal/hostctx"
 	"github.com/TomayGo/pvectl/internal/state"
 )
 
@@ -106,7 +107,7 @@ func NewRunner(e *Env, command string) (*Runner, error) {
 	e.KeepLock = KeepsLockOnSuccess(command)
 
 	continues := command == CmdStart || command == CmdMaintExit
-	existing, lerr := state.LoadState(e.StateDir)
+	existing, lerr := state.LoadStateIn(context.Background(), e.Stor())
 	if lerr != nil && existing == nil {
 		return nil, lerr
 	}
@@ -129,9 +130,9 @@ func NewRunner(e *Env, command string) (*Runner, error) {
 		e.State = existing
 	case continues && existing == nil:
 		e.Log.Warnf("no earlier state found for %s; restore will only do what it can infer", e.Target)
-		e.State = state.NewState(e.StateDir, command, e.Target, e.Self, r.StepNames())
+		e.State = state.NewStateIn(e.Stor(), command, e.Target, e.Self, r.StepNames())
 	default:
-		fresh := state.NewState(e.StateDir, command, e.Target, e.Self, r.StepNames())
+		fresh := state.NewStateIn(e.Stor(), command, e.Target, e.Self, r.StepNames())
 		if existing != nil && !existing.Finished {
 			e.Log.Warnf("discarding an unfinished %s %s state; run `pvectl abort` first if you meant to roll it back",
 				existing.Command, existing.Target)
@@ -182,11 +183,6 @@ func ResumeRunner(e *Env, st *state.State) (*Runner, error) {
 	return &Runner{Env: e, Steps: steps, Name: st.Command}, nil
 }
 
-// Hostname is the node identity recorded in the lock.
-func Hostname() string {
-	h, err := os.Hostname()
-	if err != nil {
-		return "unknown"
-	}
-	return h
-}
+// Hostname is the name of the cluster node this process runs on, as PVE
+// itself knows it (where /etc/pve/local points).
+func Hostname() string { return hostctx.NodeName() }

@@ -1,2 +1,4 @@
 /pvectl
 /dist/
+*.exe
+*.test

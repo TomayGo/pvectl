@@ -117,6 +117,13 @@ func (r *Runner) runStep(ctx context.Context, s *Step) error {
 	e := r.Env
 	st := e.State
 	e.Log.Step(s.Name, s.Desc)
+	if s.Name != lockStep {
+		// Before the step's own Skip even: a lock lost to somebody else makes
+		// "already done" as untrustworthy as "to do".
+		if err := e.ensureLockOwned(ctx, s.Name); err != nil {
+			return err
+		}
+	}
 	if s.Skip != nil {
 		skip, reason, err := s.Skip(ctx, e)
 		if err != nil {
