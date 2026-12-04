@@ -43,7 +43,7 @@ type globals struct {
 	stateDir string
 	// buildEnv wires up the clients a command works through. It is
 	// plan.NewEnv unless a test hands the command an Env made of fakes.
-	buildEnv func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options) (*plan.Env, error)
+	buildEnv func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options, deps plan.EnvDeps) (*plan.Env, error)
 	// ssh is what a rolling hand-off runs ssh through.
 	ssh remote.Runner
 }
@@ -161,7 +161,7 @@ func (g *globals) newEnv(target string) (*plan.Env, *plog.Logger, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	e, err := g.buildEnv(cfg, target, lg, g.opts)
+	e, err := g.buildEnv(cfg, target, lg, g.opts, plan.EnvDeps{Version: version})
 	if err != nil {
 		lg.Close()
 		return nil, nil, err

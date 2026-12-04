@@ -273,7 +273,7 @@ func newCLI(t *testing.T, w *world) *cli {
 	c := &cli{t: t, g: newGlobals(), w: w, config: writeFixtureConfig(t), logDir: t.TempDir(), stateDir: t.TempDir()}
 	c.g.stateDir = c.stateDir
 	c.g.ssh = w.cmd
-	c.g.buildEnv = func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options) (*plan.Env, error) {
+	c.g.buildEnv = func(cfg *config.Config, target string, lg *plog.Logger, opts plan.Options, deps plan.EnvDeps) (*plan.Env, error) {
 		c.built = append(c.built, builtEnv{target, opts})
 		if c.refuse != nil {
 			return nil, c.refuse

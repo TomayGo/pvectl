@@ -62,6 +62,9 @@ func (c *Client) ClusterStatus(ctx context.Context) (*ClusterStatus, error) {
 	}
 	sort.Strings(st.Online)
 	sort.Strings(st.Offline)
+	if c.onCluster != nil {
+		c.onCluster(st)
+	}
 	return st, nil
 }
 

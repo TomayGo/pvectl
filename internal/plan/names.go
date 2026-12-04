@@ -52,4 +52,8 @@ const (
 	// upgrade only
 	aptPlanCheck     = "apt-plan"
 	talosTargetCheck = "talos-target"
+	// off-cluster only
+	peerVersionCheck  = "peer-version"
+	caSyncCheck       = "ca-sync"
+	hostkeysSyncCheck = "hostkeys-sync"
 )

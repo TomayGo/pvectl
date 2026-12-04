@@ -53,6 +53,8 @@ type Client struct {
 	ha HAExecutor
 	// rootCA is the cluster CA pinned for the API connection.
 	rootCA string
+	// onCluster, when set, sees every cluster status that was read.
+	onCluster func(*ClusterStatus)
 }
 
 type Option func(*Client)
@@ -73,6 +75,10 @@ func WithRunner(r remote.Runner) Option { return func(c *Client) { c.runner = r 
 // WithRootCA reads the cluster CA from path instead of RootCAPath. A host that
 // is not a cluster node has no /etc/pve to read it from.
 func WithRootCA(path string) Option { return func(c *Client) { c.rootCA = path } }
+
+// WithClusterStatusHook calls f with every cluster status the client reads, so
+// that something else can learn which nodes are up without asking again.
+func WithClusterStatusHook(f func(*ClusterStatus)) Option { return func(c *Client) { c.onCluster = f } }
 
 // WithHAExecutor replaces how HA node maintenance is requested. The default
 // runs the local ha-manager.
