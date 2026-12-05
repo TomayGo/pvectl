@@ -3,6 +3,7 @@ package plan
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -443,6 +444,100 @@ func TestCASyncAndHostKeysSync(t *testing.T) {
 			}
 		}
 	})
+}
+
+// pmxcfs keeps /etc/pve/nodes/*/ssh_known_hosts without a final newline.
+// Read with cat they ran together into one line, which made the first node
+// look drifted and every other node look keyless. The script is run for real
+// (sh stands in for the node) over files shaped as pmxcfs shapes them.
+func TestSyncScriptKeepsKnownHostsFilesApart(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("needs sh to stand in for a node")
+	}
+	for _, sc := range []struct {
+		name, ca string
+		files    map[string]string
+	}{
+		{"no final newline, as pmxcfs holds them", "CA-PEM", map[string]string{
+			"pve-1": "pve-1 ssh-rsa AAAAkey1", "pve-2": "pve-2 ssh-rsa AAAAkey2", "pve-3": "pve-3 ssh-rsa AAAAkey3"}},
+		{"final newline", "CA-PEM\n", map[string]string{
+			"pve-1": "pve-1 ssh-rsa AAAAkey1\n", "pve-2": "pve-2 ssh-rsa AAAAkey2\n", "pve-3": "pve-3 ssh-rsa AAAAkey3\n"}},
+		{"mixed, an empty file among them", "CA-PEM", map[string]string{
+			"pve-1": "pve-1 ssh-rsa AAAAkey1", "pve-2": "", "pve-3": "pve-3 ssh-rsa AAAAkey3\n"}},
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ca := filepath.ToSlash(filepath.Join(dir, "pve-root-ca.pem"))
+			writeFile(t, ca, sc.ca)
+			for node, content := range sc.files {
+				if err := os.Mkdir(filepath.Join(dir, node), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(dir, node, "ssh_known_hosts"), content)
+			}
+			script := syncScriptFor("'"+ca+"'", "'"+filepath.ToSlash(dir)+"'/*/ssh_known_hosts")
+			out, err := exec.Command("sh", "-c", script).Output()
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			body, ok := strings.CutPrefix(string(out), "PVECTL-OK\n")
+			if !ok {
+				t.Fatalf("no marker: %q", out)
+			}
+			if body, ok = strings.CutSuffix(body, syncEnd+"\n"); !ok {
+				t.Fatalf("not a whole reply: %q", out)
+			}
+			gotCA, hosts, ok := parseSync(body)
+			if !ok || strings.TrimSpace(gotCA) != "CA-PEM" {
+				t.Fatalf("ca %q, ok %v, in %q", gotCA, ok, body)
+			}
+			keys := hostKeys(hosts)
+			for node, content := range sc.files {
+				if content == "" {
+					if len(keys[node]) != 0 {
+						t.Errorf("%s: a key out of an empty file: %v", node, keys[node])
+					}
+					continue
+				}
+				f := strings.Fields(content)
+				want := f[1] + " " + f[2]
+				if len(keys[node]) != 1 || !keys[node][want] {
+					t.Errorf("%s: keys %v, want exactly %q (reply %q)", node, keys[node], want, hosts)
+				}
+			}
+			for _, line := range strings.Split(strings.TrimSpace(hosts), "\n") {
+				if n := len(strings.Fields(line)); n != 3 {
+					t.Errorf("line %q has %d fields, want 3: files ran together", line, n)
+				}
+			}
+			// and the check itself, fed that very reply, judges each node on its own
+			o := newOffEnv(t, CmdReboot)
+			o.ssh.Answer = func(remotetest.Call) remotetest.Result { return remotetest.Result{Stdout: string(out)} }
+			writeFile(t, o.Host.Off.PVECA, "CA-PEM")
+			writeFile(t, o.Host.Off.SSH.KnownHosts, knownHostsOK)
+			r := &Report{}
+			checkHostKeysSync(context.Background(), o.Env, r)
+			st, d := statusOf(r, hostkeysSyncCheck)
+			if sc.files["pve-2"] == "" {
+				if st != Warn || !strings.Contains(d, "no host key for pve-2") || strings.Contains(d, "does not have") {
+					t.Errorf("%s %s", st, d)
+				}
+			} else if st != Pass {
+				t.Errorf("%s %s", st, d)
+			}
+		})
+	}
+}
+
+// Where there is no sh to run it, at least pin that the script does not read
+// the files with cat, which is what broke the check.
+func TestSyncScriptDoesNotCatKnownHosts(t *testing.T) {
+	if !strings.Contains(syncScript, `awk 1 "$f"`) || strings.Contains(syncScript, `cat "$f"`) {
+		t.Errorf("known_hosts files must be read with awk 1 so a missing final newline cannot join two of them:\n%s", syncScript)
+	}
+	if !strings.Contains(syncScript, "/etc/pve/pve-root-ca.pem") || !strings.Contains(syncScript, "/etc/pve/nodes/*/ssh_known_hosts") {
+		t.Errorf("the script no longer reads the pmxcfs paths:\n%s", syncScript)
+	}
 }
 
 // A reply cut off partway by a dropped connection is not an answer. With no

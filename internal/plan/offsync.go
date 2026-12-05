@@ -39,9 +39,23 @@ type syncRead struct {
 
 // syncScript reads everything first and only then prints, marker first and the
 // end marker last, so that a reply that reaches its end is a whole one.
-const syncScript = "ca=$(cat /etc/pve/pve-root-ca.pem) && " +
-	"kh=$(for f in /etc/pve/nodes/*/ssh_known_hosts; do [ -f \"$f\" ] && cat \"$f\"; done; true) && " +
-	"{ echo PVECTL-OK; printf '%s\\n' \"$ca\"; echo " + syncSeparator + "; printf '%s\\n' \"$kh\"; echo " + syncEnd + "; }"
+//
+// Each ssh_known_hosts is read with awk 1, not cat: pmxcfs holds these files
+// without a final newline, and cat would run the last line of one into the
+// first of the next, so that one node's key reads as another's. awk 1 ends
+// every line it copies with a newline and prints an empty file as nothing. The
+// CA needs no such care: $(...) drops its trailing newlines and printf puts
+// exactly one back.
+var syncScript = syncScriptFor("/etc/pve/pve-root-ca.pem", "/etc/pve/nodes/*/ssh_known_hosts")
+
+// syncScriptFor is syncScript for a CA at caPath and the known_hosts files
+// matching khGlob; both are shell words, inserted as they are (so a glob stays
+// a glob). Tests point it at a directory they own.
+func syncScriptFor(caPath, khGlob string) string {
+	return "ca=$(cat " + caPath + ") && " +
+		"kh=$(for f in " + khGlob + "; do [ -f \"$f\" ] && awk 1 \"$f\"; done; true) && " +
+		"{ echo PVECTL-OK; printf '%s\\n' \"$ca\"; echo " + syncSeparator + "; printf '%s\\n' \"$kh\"; echo " + syncEnd + "; }"
+}
 
 // whole returns the body of a reply that ends with syncEnd, without it.
 func whole(res remote.Result) (string, bool) {
