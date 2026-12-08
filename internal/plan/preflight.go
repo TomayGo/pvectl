@@ -85,6 +85,7 @@ var CheckNames = []string{
 	// upgrade only
 	aptPlanCheck,
 	talosTargetCheck,
+	tbnetDKMSCheck,
 	// off-cluster only
 	peerVersionCheck,
 	caSyncCheck,

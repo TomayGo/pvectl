@@ -80,6 +80,10 @@ passing a different tag then is an error rather than a mixed cluster. Like
 rolling reboot, it hands the run over to a peer when it reaches the node it is
 running on (--no-handoff: stop there instead).
 
+The run stops before rebooting a node whose newest kernel lacks the patched
+thunderbolt_net of the thunderbolt-net-pad DKMS package, where that package is
+installed (--skip-check tbnet-dkms overrides, for every node it reaches).
+
 Kubernetes itself (talosctl upgrade-k8s) is not part of this.`),
 		Args:              rollingArgs,
 		ValidArgsFunction: completeCluster,
