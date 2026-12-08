@@ -19,8 +19,8 @@ func TestStepNamesAreStable(t *testing.T) {
 		CmdShutdown:   append(append([]string{}, enter...), "talos-stop", "guest-stop", "host-shutdown", "wait-down"),
 		CmdReboot: append(append([]string{}, enter...), "talos-stop", "guest-stop", "host-reboot", "wait-down",
 			"wait-up", "restore", "verify"),
-		CmdUpgrade: append(append([]string{}, enter...), "talos-upgrade", "host-upgrade", "talos-stop", "guest-stop",
-			"host-reboot", "wait-down", "wait-up", "restore", "verify", "upgrade-check"),
+		CmdUpgrade: append(append([]string{}, enter...), "talos-upgrade", "host-upgrade", "dkms-check", "talos-stop",
+			"guest-stop", "host-reboot", "wait-down", "wait-up", "restore", "verify", "upgrade-check"),
 		CmdStart: {"lock", "wake", "wait-up", "restore", "verify"},
 	}
 	for command, names := range want {
@@ -40,7 +40,7 @@ func TestStepNamesAreStable(t *testing.T) {
 func TestCheckNamesAreStable(t *testing.T) {
 	want := []string{"cluster-lock", "quorum", "nodes-online", "self-host", "ceph-health", "ceph-pgs", "ceph-flags",
 		"k8s-ready", "k8s-drain", "etcd", "ha-capacity", "ha-affinity", "tasks", "guests", "ssh-path",
-		"ephemeral-data", "apt-plan", "talos-target", "peer-version", "ca-sync", "hostkeys-sync"}
+		"ephemeral-data", "apt-plan", "talos-target", "tbnet-dkms", "peer-version", "ca-sync", "hostkeys-sync"}
 	if !reflect.DeepEqual(CheckNames, want) {
 		t.Errorf("check names:\n got %v\nwant %v", CheckNames, want)
 	}

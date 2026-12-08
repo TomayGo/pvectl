@@ -51,8 +51,10 @@ func StepsFor(command string, e *Env) ([]Step, error) {
 		steps = append(steps, hostPowerAndWait("reboot")...)
 		return append(steps, stepWaitUp(), stepRestore(), stepVerify()), nil
 	case CmdUpgrade:
-		// The installs sit between the drain and talos-stop; see upgrade.go.
-		steps := append(maintEnterSteps(e, true), stepTalosUpgrade(), stepHostUpgrade(), stepTalosStop(), stepGuestStop())
+		// The installs, and the check on what they left behind, sit between the
+		// drain and talos-stop; see upgrade.go.
+		steps := append(maintEnterSteps(e, true), stepTalosUpgrade(), stepHostUpgrade(), stepDKMSCheck(),
+			stepTalosStop(), stepGuestStop())
 		steps = append(steps, hostPowerAndWait("reboot")...)
 		return append(steps, stepWaitUp(), stepRestore(), stepVerify(), stepUpgradeCheck()), nil
 	case CmdStart:

@@ -100,7 +100,11 @@ release written to the Talos VM's inactive boot slot. Neither reboots anything
 itself; the host reboot that follows boots both, so the node goes down once.
 
 The run refuses a full-upgrade that would remove packages or change the major
-version of Ceph or pve-manager: those need a human and their own procedure.`),
+version of Ceph or pve-manager: those need a human and their own procedure.
+
+On a node with the thunderbolt-net-pad DKMS package, it also stops before the
+reboot if the newest installed kernel lacks the patched thunderbolt_net, in
+/updates/dkms or in the initramfs (--skip-check tbnet-dkms overrides).`),
 	}
 	c.AddCommand(g.withTalosFlags(g.nodeOpCmd("node", plan.CmdUpgrade, "Upgrade one node and reboot it")))
 	return c

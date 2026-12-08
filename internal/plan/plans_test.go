@@ -43,13 +43,14 @@ func TestUpgradeInstallsBeforeStopping(t *testing.T) {
 	for i, s := range steps {
 		pos[s.Name] = i
 	}
-	for _, name := range []string{"k8s-drain", "talos-upgrade", "host-upgrade", "talos-stop", "host-reboot", "verify", "upgrade-check"} {
+	for _, name := range []string{"k8s-drain", "talos-upgrade", "host-upgrade", "dkms-check", "talos-stop", "host-reboot", "verify", "upgrade-check"} {
 		if _, ok := pos[name]; !ok {
 			t.Fatalf("upgrade plan has no %s step", name)
 		}
 	}
 	if !(pos["k8s-drain"] < pos["talos-upgrade"] && pos["talos-upgrade"] < pos["host-upgrade"] &&
-		pos["host-upgrade"] < pos["talos-stop"] && pos["verify"] < pos["upgrade-check"]) {
+		pos["host-upgrade"] < pos["dkms-check"] && pos["dkms-check"] < pos["talos-stop"] &&
+		pos["verify"] < pos["upgrade-check"]) {
 		t.Fatalf("steps out of order: %v", pos)
 	}
 	if KeepsLockOnSuccess(CmdUpgrade) {

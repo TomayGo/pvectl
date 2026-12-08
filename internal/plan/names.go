@@ -22,6 +22,7 @@ const (
 	verifyStep       = "verify"
 	talosUpgradeStep = "talos-upgrade"
 	hostUpgradeStep  = "host-upgrade"
+	dkmsCheckStep    = "dkms-check"
 	upgradeCheckStep = "upgrade-check"
 )
 
@@ -52,6 +53,9 @@ const (
 	// upgrade only
 	aptPlanCheck     = "apt-plan"
 	talosTargetCheck = "talos-target"
+	// tbnetDKMSCheck is not part of preflight: it is the dkms-check step,
+	// which has to see what full-upgrade installed.
+	tbnetDKMSCheck = "tbnet-dkms"
 	// off-cluster only
 	peerVersionCheck  = "peer-version"
 	caSyncCheck       = "ca-sync"

@@ -75,8 +75,9 @@ pvectl rolling upgrade cluster --talos-version v1.13.7   # every node, one at a 
 ```
 
 Per node: drain -> Talos release written to the VM's inactive boot slot ->
-`apt-get update && full-upgrade` on the host -> one reboot that boots both ->
-restore -> verify -> `upgrade-check` (did Talos actually boot the new release).
+`apt-get update && full-upgrade` on the host -> `dkms-check` -> one reboot that
+boots both -> restore -> verify -> `upgrade-check` (did Talos actually boot the
+new release).
 Without `--talos-version` only the host is upgraded. It takes a tag, `latest`
 (newest stable release) or `latest-patch` (newest patch of the minor the
 cluster runs); an alias is resolved to a tag once at the start and only the tag
@@ -90,6 +91,20 @@ The upgrade refuses, in preflight and again after `apt-get update`, a
 full-upgrade that would remove a package or change the major version of Ceph or
 pve-manager, and a Talos target that is a downgrade or does not exist in the
 registry. A continued rolling upgrade keeps the Talos release it started with.
+
+**`dkms-check`: no reboot into a kernel without the patched `thunderbolt_net`.**
+The `thunderbolt-net-pad` DKMS package skips a kernel it has not been verified
+against without failing `apt`, so `full-upgrade` succeeding says nothing about
+it. On a node that has `/usr/src/thunderbolt-net-pad-*` or
+`/var/lib/dkms/thunderbolt-net-pad` (others pass), for the newest installed
+`*-pve` kernel, `modinfo` must resolve `thunderbolt_net` to a file under
+`updates/dkms` and the initramfs must contain it. Otherwise the run stops with
+the node drained, nothing stopped and nothing rebooted -- in a rolling upgrade,
+before any other node is touched. Do not reboot that node by other means until
+it is fixed (`pvectl reboot` does not check): fix the package, then
+`pvectl resume`; or `pvectl abort` to put the node back in service meanwhile.
+In an emergency `--skip-check tbnet-dkms` reboots without the patched module.
+`--dry-run` runs the check against what is installed now.
 
 A shutdown leaves the window open, so it is two commands:
 

@@ -20,7 +20,9 @@ import (
 // release, so each node goes down exactly once for both.
 //
 // Both installs come before talos-stop on purpose: if either fails, the node
-// is drained but nothing is down yet, and `abort` puts it straight back.
+// is drained but nothing is down yet, and `abort` puts it straight back. The
+// dkms-check step (tbnet.go) follows them for the same reason: it can still
+// call the reboot off at that point.
 
 // talosVersionRE is what --talos-version accepts: a release tag.
 var talosVersionRE = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`)
